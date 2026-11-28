@@ -27,7 +27,7 @@ index e1b0d455b..58771db54 100644
 +            hit_alignment_tokens=hit_align,
          )
 diff --git a/vllm/models/inkling2/nvidia/attention.py b/vllm/models/inkling2/nvidia/attention.py
-index 18c1bee97..a67df2b35 100644
+index 18c1bee97..6b6262caf 100644
 --- a/vllm/models/inkling2/nvidia/attention.py
 +++ b/vllm/models/inkling2/nvidia/attention.py
 @@ -59,6 +59,14 @@ from .ops.attention import (
@@ -84,55 +84,7 @@ index 18c1bee97..a67df2b35 100644
          self.w8: dict[str, W8Linear] | None = None  # process_weights_after_loading
          forward_context = vllm_config.compilation_config.static_forward_context
          if prefix in forward_context:
-@@ -316,12 +342,41 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
-         self.w8: dict[str, W8Linear] | None = None
-         if os.environ.get("HYPERINKLING_ATTN_W8") == "1":
-             used = sum(self.split_sizes[:6])  # without the alignment pad rows
--            self.w8 = {
--                "qkvr": W8Linear(self.qkvr.weight.data[:used]),
--                "wo": W8Linear(self.wo_ud.weight.data),
--            }
--            for layer in (self.qkvr, self.wo_ud):
--                layer.weight.data = layer.weight.data.new_empty((0,))
-+            if getattr(self, "qkvr_gguf", False) and getattr(self, "wo_gguf", False):
-+                from ..gguf_loader import GGMLType
-+                from .ops.gguf_dequant import gguf_dequant_bf16
-+
-+                qkvr_parts = []
-+                for idx, (gtype, out_f, in_f) in enumerate(self.qkvr.shard_meta):
-+                    w_raw = getattr(self.qkvr, f"w_raw_{idx}")
-+                    if gtype in (GGMLType.BF16, GGMLType.F16, GGMLType.F32):
-+                        qkvr_parts.append(w_raw.to(torch.bfloat16))
-+                    else:
-+                        qkvr_parts.append(gguf_dequant_bf16(w_raw, gtype, (out_f, in_f)))
-+                    delattr(self.qkvr, f"w_raw_{idx}")
-+                qkvr_w = torch.cat(qkvr_parts, dim=0)[:used]
-+                if self.wo_ud.ggml_type in (GGMLType.BF16, GGMLType.F16, GGMLType.F32):
-+                    wo_w = self.wo_ud.w_raw.to(torch.bfloat16)
-+                else:
-+                    wo_w = gguf_dequant_bf16(
-+                        self.wo_ud.w_raw,
-+                        self.wo_ud.ggml_type,
-+                        (self.wo_ud.out_features, self.wo_ud.in_features),
-+                    )
-+                self.wo_ud.w_raw = self.wo_ud.w_raw.new_empty((0,))
-+                self.w8 = {
-+                    "qkvr": W8Linear(qkvr_w),
-+                    "wo": W8Linear(wo_w),
-+                }
-+                self.qkvr_gguf = False
-+                self.wo_gguf = False
-+            else:
-+                self.w8 = {
-+                    "qkvr": W8Linear(self.qkvr.weight.data[:used]),
-+                    "wo": W8Linear(self.wo_ud.weight.data),
-+                }
-+                for layer in (self.qkvr, self.wo_ud):
-+                    layer.weight.data = layer.weight.data.new_empty((0,))
- 
-     def get_attn_backend(self) -> type[AttentionBackend]:
-         return Inkling2AttentionBackend
-@@ -341,6 +396,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -341,6 +367,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
          cache = self.pass_caches[pass_idx - 1]
          return cache.prefix, cache.kv_cache
  
@@ -144,7 +96,7 @@ index 18c1bee97..a67df2b35 100644
      def _project(
          self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor
      ) -> list[torch.Tensor]:
-@@ -392,11 +452,14 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -392,11 +423,14 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
      def _split_kv_cache(
          self, kv_cache: torch.Tensor
      ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -161,7 +113,7 @@ index 18c1bee97..a67df2b35 100644
          return (
              canonicalize_singleton_dim_strides(key_cache),
              canonicalize_singleton_dim_strides(value_cache),
-@@ -492,6 +555,18 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -492,6 +526,18 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
              conv_md = conv_metadata(conv_state)
              assert conv_md is not None
              key_cache, value_cache = self._split_kv_cache(kv_cache)
@@ -180,7 +132,7 @@ index 18c1bee97..a67df2b35 100644
              attention_prologue(
                  q,
                  r.view(num_tokens, self.num_heads, self.d_rel),
-@@ -511,9 +586,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -511,9 +557,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                  conv_md.seq_idx,
                  conv_md.slot_mapping,
                  conv_md.query_start,
@@ -193,7 +145,7 @@ index 18c1bee97..a67df2b35 100644
                  clipped_q,
                  rel_logits,
                  md.query_start_loc,
-@@ -522,6 +597,16 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -522,6 +568,16 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                  rel_threshold=self.rel_clip,
                  norm_eps=self.eps,
              )
@@ -210,7 +162,7 @@ index 18c1bee97..a67df2b35 100644
          if decode_splits:
              assert md is not None
              self._decode_attention(
-@@ -534,6 +619,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -534,6 +590,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                  output[:num_decode_tokens],
                  decode_splits,
                  num_decodes,
@@ -218,7 +170,7 @@ index 18c1bee97..a67df2b35 100644
              )
          if num_decode_tokens < num_tokens:
              out = q.new_empty(
-@@ -559,6 +645,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -559,6 +616,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
                      num_splits,
                      use_scheduler,
                      num_decodes,
@@ -226,7 +178,7 @@ index 18c1bee97..a67df2b35 100644
                  )
              else:
                  out.zero_()
-@@ -610,6 +697,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -610,6 +668,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
          output: torch.Tensor,
          num_splits: int,
          num_reqs: int,
@@ -234,7 +186,7 @@ index 18c1bee97..a67df2b35 100644
      ) -> None:
          key_cache, value_cache = self._split_kv_cache(kv_cache)
          mixed = num_reqs < md.seq_lens.shape[0]
-@@ -617,6 +705,85 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -617,6 +676,85 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
          max_query_len = md.max_query_len
          if mixed:
              max_query_len = min(self.max_decode_query_len, num_tokens - num_reqs + 1)
@@ -320,7 +272,7 @@ index 18c1bee97..a67df2b35 100644
          rel_decode_attention(
              q,
              key_cache,
-@@ -646,6 +813,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -646,6 +784,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
          num_splits: int,
          use_scheduler: bool,
          num_decodes: int,
@@ -328,7 +280,7 @@ index 18c1bee97..a67df2b35 100644
      ) -> None:
          """FA4 for the requests after the first `num_decodes`."""
          num_decode_tokens = md.num_decode_tokens if num_decodes else 0
-@@ -654,6 +822,32 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+@@ -654,6 +793,32 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
          if num_decodes:
              cu_seqlens_q = cu_seqlens_q - num_decode_tokens
          key_cache, value_cache = self._split_kv_cache(kv_cache)
@@ -361,57 +313,6 @@ index 18c1bee97..a67df2b35 100644
          if not use_sm100_kernels():
              rel_attention(
                  q[:nt],
-diff --git a/vllm/models/inkling2/nvidia/gguf_model.py b/vllm/models/inkling2/nvidia/gguf_model.py
-index 053d88af3..6626a450e 100644
---- a/vllm/models/inkling2/nvidia/gguf_model.py
-+++ b/vllm/models/inkling2/nvidia/gguf_model.py
-@@ -5,6 +5,7 @@
- 
- from __future__ import annotations
- 
-+import os
- from dataclasses import dataclass
- from typing import Any
- 
-@@ -158,6 +159,13 @@ def load_inkling2_gguf(model: Any, gguf_path: str, device: str | torch.device =
-                 out_f, in_f = info.shape
-                 if gtype in (GGMLType.BF16, GGMLType.F16, GGMLType.F32):
-                     model.lm_head.weight.data[:out_f].copy_(raw.to(model.lm_head.weight.dtype))
-+                elif os.environ.get("HYPERINKLING_HEAD_W8") == "1":
-+                    from .ops.gguf_dequant import gguf_dequant_bf16
-+                    from .ops.linear_w8 import W8Linear
-+
-+                    w_bf16 = gguf_dequant_bf16(raw.to(dev), int(gtype), (out_f, in_f))
-+                    model.lm_head.hyperinkling_w8 = W8Linear(w_bf16)
-+                    model.lm_head.weight.data = model.lm_head.weight.data.new_empty((0,))
-                 else:
-                     model.lm_head.inkling2_gguf = GGUFHeadWeight(
-                         w_raw=raw.to(dev),
-diff --git a/vllm/models/inkling2/nvidia/model.py b/vllm/models/inkling2/nvidia/model.py
-index d6113a5e5..4bcc10740 100644
---- a/vllm/models/inkling2/nvidia/model.py
-+++ b/vllm/models/inkling2/nvidia/model.py
-@@ -113,7 +113,7 @@ class Inkling2LogitsProcessor(LogitsProcessor):
-                 gguf.in_features,
-             ).float()
-             n = min(logits.shape[-1], self.org_vocab_size)
--            return logits[..., :n]
-+            return logits if n == logits.shape[-1] else logits[..., :n].contiguous()
-         from vllm.model_executor.layers.linear import UnquantizedLinearMethod
-         from vllm.model_executor.layers.vocab_parallel_embedding import (
-             UnquantizedEmbeddingMethod,
-@@ -929,7 +929,10 @@ class Inkling2ForConditionalGeneration(
-                 return dequantize_int8(q[ids], scale[ids]).to(torch.bfloat16)
- 
-             embed.forward = types.MethodType(forward, embed)
--        if os.environ.get("HYPERINKLING_HEAD_W8") == "1":
-+        if (
-+            os.environ.get("HYPERINKLING_HEAD_W8") == "1"
-+            and not hasattr(self.lm_head, "hyperinkling_w8")
-+        ):
-             self.lm_head.hyperinkling_w8 = W8Linear(self.lm_head.weight.data)
-             # DSpark shares this head: its base logits and Markov fold read
-             # `hyperinkling_w8` too, so the bf16 rows can go.
 diff --git a/vllm/models/inkling2/nvidia/ops/kvarn_kv.py b/vllm/models/inkling2/nvidia/ops/kvarn_kv.py
 new file mode 100644
 index 000000000..0299c86a0
@@ -1105,37 +1006,3 @@ index 000000000..0299c86a0
 +        num_warps=8 if block_m >= 128 else 4,
 +        num_stages=2,
 +    )
-diff --git a/vllm/models/inkling2/nvidia/ops/moe_gguf.py b/vllm/models/inkling2/nvidia/ops/moe_gguf.py
-index 3cc4e4cbd..c2a0fb2a0 100644
---- a/vllm/models/inkling2/nvidia/ops/moe_gguf.py
-+++ b/vllm/models/inkling2/nvidia/ops/moe_gguf.py
-@@ -21,7 +21,7 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
- 
- from .gguf_tables import get_gguf_tables
- 
--_BLOCK_M = 16
-+_BLOCK_M = 4
- 
- _MOE_CUDA_SRC = r"""
- #include <torch/extension.h>
-@@ -54,9 +54,9 @@ __device__ __forceinline__ float warp_sum(float val) {
-     return val;
- }
- 
--// Each warp computes 1 output column n for up to BLOCK_M (16) sorted rows of one expert.
-+// Each warp computes 1 output column n for up to BLOCK_M (4) sorted rows of one expert.
- // grid: (cdiv(N, 4), max_blocks), block: (32, 4)
--constexpr int BLOCK_M = 16;
-+constexpr int BLOCK_M = 4;
- 
- template <int CODEC>
- __global__ void gguf_moe_tiled_kernel(
-@@ -664,7 +664,7 @@ class GGUFExperts:
-         from .moe_sm90 import swiglu
- 
-         tokens, topk = ids.shape
--        if tokens > 16:
-+        if tokens > 32 and not torch.cuda.is_current_stream_capturing():
-             return self._prefill_cublas(x, ids, weights, src2dst, gate_cap, up_cap)
-         rows = tokens * topk
-         alignment = moe_align_block_size(

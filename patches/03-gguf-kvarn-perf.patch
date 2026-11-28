@@ -1,0 +1,1037 @@
+diff --git a/vllm/models/inkling2/nvidia/attention.py b/vllm/models/inkling2/nvidia/attention.py
+index 6b6262caf..a67df2b35 100644
+--- a/vllm/models/inkling2/nvidia/attention.py
++++ b/vllm/models/inkling2/nvidia/attention.py
+@@ -342,12 +342,41 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+         self.w8: dict[str, W8Linear] | None = None
+         if os.environ.get("HYPERINKLING_ATTN_W8") == "1":
+             used = sum(self.split_sizes[:6])  # without the alignment pad rows
+-            self.w8 = {
+-                "qkvr": W8Linear(self.qkvr.weight.data[:used]),
+-                "wo": W8Linear(self.wo_ud.weight.data),
+-            }
+-            for layer in (self.qkvr, self.wo_ud):
+-                layer.weight.data = layer.weight.data.new_empty((0,))
++            if getattr(self, "qkvr_gguf", False) and getattr(self, "wo_gguf", False):
++                from ..gguf_loader import GGMLType
++                from .ops.gguf_dequant import gguf_dequant_bf16
++
++                qkvr_parts = []
++                for idx, (gtype, out_f, in_f) in enumerate(self.qkvr.shard_meta):
++                    w_raw = getattr(self.qkvr, f"w_raw_{idx}")
++                    if gtype in (GGMLType.BF16, GGMLType.F16, GGMLType.F32):
++                        qkvr_parts.append(w_raw.to(torch.bfloat16))
++                    else:
++                        qkvr_parts.append(gguf_dequant_bf16(w_raw, gtype, (out_f, in_f)))
++                    delattr(self.qkvr, f"w_raw_{idx}")
++                qkvr_w = torch.cat(qkvr_parts, dim=0)[:used]
++                if self.wo_ud.ggml_type in (GGMLType.BF16, GGMLType.F16, GGMLType.F32):
++                    wo_w = self.wo_ud.w_raw.to(torch.bfloat16)
++                else:
++                    wo_w = gguf_dequant_bf16(
++                        self.wo_ud.w_raw,
++                        self.wo_ud.ggml_type,
++                        (self.wo_ud.out_features, self.wo_ud.in_features),
++                    )
++                self.wo_ud.w_raw = self.wo_ud.w_raw.new_empty((0,))
++                self.w8 = {
++                    "qkvr": W8Linear(qkvr_w),
++                    "wo": W8Linear(wo_w),
++                }
++                self.qkvr_gguf = False
++                self.wo_gguf = False
++            else:
++                self.w8 = {
++                    "qkvr": W8Linear(self.qkvr.weight.data[:used]),
++                    "wo": W8Linear(self.wo_ud.weight.data),
++                }
++                for layer in (self.qkvr, self.wo_ud):
++                    layer.weight.data = layer.weight.data.new_empty((0,))
+ 
+     def get_attn_backend(self) -> type[AttentionBackend]:
+         return Inkling2AttentionBackend
+diff --git a/vllm/models/inkling2/nvidia/gguf_model.py b/vllm/models/inkling2/nvidia/gguf_model.py
+index 053d88af3..6626a450e 100644
+--- a/vllm/models/inkling2/nvidia/gguf_model.py
++++ b/vllm/models/inkling2/nvidia/gguf_model.py
+@@ -5,6 +5,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from dataclasses import dataclass
+ from typing import Any
+ 
+@@ -158,6 +159,13 @@ def load_inkling2_gguf(model: Any, gguf_path: str, device: str | torch.device =
+                 out_f, in_f = info.shape
+                 if gtype in (GGMLType.BF16, GGMLType.F16, GGMLType.F32):
+                     model.lm_head.weight.data[:out_f].copy_(raw.to(model.lm_head.weight.dtype))
++                elif os.environ.get("HYPERINKLING_HEAD_W8") == "1":
++                    from .ops.gguf_dequant import gguf_dequant_bf16
++                    from .ops.linear_w8 import W8Linear
++
++                    w_bf16 = gguf_dequant_bf16(raw.to(dev), int(gtype), (out_f, in_f))
++                    model.lm_head.hyperinkling_w8 = W8Linear(w_bf16)
++                    model.lm_head.weight.data = model.lm_head.weight.data.new_empty((0,))
+                 else:
+                     model.lm_head.inkling2_gguf = GGUFHeadWeight(
+                         w_raw=raw.to(dev),
+diff --git a/vllm/models/inkling2/nvidia/model.py b/vllm/models/inkling2/nvidia/model.py
+index d6113a5e5..4bcc10740 100644
+--- a/vllm/models/inkling2/nvidia/model.py
++++ b/vllm/models/inkling2/nvidia/model.py
+@@ -113,7 +113,7 @@ class Inkling2LogitsProcessor(LogitsProcessor):
+                 gguf.in_features,
+             ).float()
+             n = min(logits.shape[-1], self.org_vocab_size)
+-            return logits[..., :n]
++            return logits if n == logits.shape[-1] else logits[..., :n].contiguous()
+         from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+         from vllm.model_executor.layers.vocab_parallel_embedding import (
+             UnquantizedEmbeddingMethod,
+@@ -929,7 +929,10 @@ class Inkling2ForConditionalGeneration(
+                 return dequantize_int8(q[ids], scale[ids]).to(torch.bfloat16)
+ 
+             embed.forward = types.MethodType(forward, embed)
+-        if os.environ.get("HYPERINKLING_HEAD_W8") == "1":
++        if (
++            os.environ.get("HYPERINKLING_HEAD_W8") == "1"
++            and not hasattr(self.lm_head, "hyperinkling_w8")
++        ):
+             self.lm_head.hyperinkling_w8 = W8Linear(self.lm_head.weight.data)
+             # DSpark shares this head: its base logits and Markov fold read
+             # `hyperinkling_w8` too, so the bf16 rows can go.
+diff --git a/vllm/models/inkling2/nvidia/ops/kvarn_kv.py b/vllm/models/inkling2/nvidia/ops/kvarn_kv.py
+index 0299c86a0..fea4505ef 100644
+--- a/vllm/models/inkling2/nvidia/ops/kvarn_kv.py
++++ b/vllm/models/inkling2/nvidia/ops/kvarn_kv.py
+@@ -29,8 +29,11 @@ from __future__ import annotations
+ import functools
+ import math
+ import os
++from functools import lru_cache
+ from dataclasses import dataclass
+ 
++import os
++from torch.utils.cpp_extension import load_inline
+ import torch
+ 
+ from vllm.triton_utils import tl, triton
+@@ -274,6 +277,283 @@ def quantize_and_store_blocks(
+     value_cache.index_copy_(0, block_ids, v_blk)
+ 
+ 
++
++_KVARN_DECODE_CPP = """
++#include <torch/extension.h>
++void kvarn_ingest_decode_cuda(
++    torch::Tensor k_rot, torch::Tensor v_rot, torch::Tensor slot_mapping,
++    torch::Tensor k_pool, torch::Tensor v_pool,
++    torch::Tensor block_to_tail, torch::Tensor tail_to_bid, torch::Tensor tail_alloc_ptr,
++    torch::Tensor flush_bids, torch::Tensor flush_slots, int64_t group);
++"""
++
++_KVARN_DECODE_CUDA = r"""
++#include <torch/extension.h>
++#include <ATen/cuda/CUDAContext.h>
++#include <cuda_fp16.h>
++#include <cstdint>
++
++__global__ void kvarn_ingest_decode_kernel(
++    const __half* __restrict__ k_rot,
++    const __half* __restrict__ v_rot,
++    const int64_t* __restrict__ slot_mapping,
++    __half* __restrict__ k_pool,
++    __half* __restrict__ v_pool,
++    int32_t* __restrict__ block_to_tail,
++    int32_t* __restrict__ tail_to_bid,
++    int32_t* __restrict__ tail_alloc_ptr,
++    int32_t* __restrict__ flush_bids,
++    int32_t* __restrict__ flush_slots,
++    int T, int max_tail_blocks, int group, int hk_d
++) {
++    __shared__ int32_t s_slot[32];
++    __shared__ int32_t s_off[32];
++
++    if (threadIdx.x == 0) {
++        int ptr = tail_alloc_ptr[0];
++        for (int t = 0; t < T; ++t) {
++            int64_t s = slot_mapping[t];
++            if (s < 0) {
++                s_slot[t] = -1;
++                s_off[t] = 0;
++                flush_bids[t] = -1;
++                flush_slots[t] = -1;
++                continue;
++            }
++            int bid = (int)(s / group);
++            int off = (int)(s % group);
++            int ts = block_to_tail[bid];
++            if (ts < 0) {
++                ts = ptr;
++                ptr = (ptr + 1 >= max_tail_blocks) ? 0 : (ptr + 1);
++                int prev_bid = tail_to_bid[ts];
++                if (prev_bid >= 0) block_to_tail[prev_bid] = -1;
++                tail_to_bid[ts] = bid;
++                block_to_tail[bid] = ts;
++            }
++            s_slot[t] = ts;
++            s_off[t] = off;
++            if (off == group - 1) {
++                flush_bids[t] = bid;
++                flush_slots[t] = ts;
++                block_to_tail[bid] = -1;
++                tail_to_bid[ts] = -1;
++            } else {
++                flush_bids[t] = -1;
++                flush_slots[t] = -1;
++            }
++        }
++        tail_alloc_ptr[0] = ptr;
++    }
++    __syncthreads();
++
++    int n_vec = hk_d >> 3;
++    for (int t = 0; t < T; ++t) {
++        int ts = s_slot[t];
++        if (ts < 0) continue;
++        int off = s_off[t];
++        int64_t src_base = (int64_t)t * hk_d;
++        int64_t dst_base = ((int64_t)ts * group + off) * hk_d;
++        const uint4* ks = reinterpret_cast<const uint4*>(k_rot + src_base);
++        const uint4* vs = reinterpret_cast<const uint4*>(v_rot + src_base);
++        uint4* kd = reinterpret_cast<uint4*>(k_pool + dst_base);
++        uint4* vd = reinterpret_cast<uint4*>(v_pool + dst_base);
++        for (int i = threadIdx.x; i < n_vec; i += blockDim.x) {
++            kd[i] = ks[i];
++            vd[i] = vs[i];
++        }
++    }
++}
++
++void kvarn_ingest_decode_cuda(
++    torch::Tensor k_rot, torch::Tensor v_rot, torch::Tensor slot_mapping,
++    torch::Tensor k_pool, torch::Tensor v_pool,
++    torch::Tensor block_to_tail, torch::Tensor tail_to_bid, torch::Tensor tail_alloc_ptr,
++    torch::Tensor flush_bids, torch::Tensor flush_slots, int64_t group
++) {
++    int T = (int)slot_mapping.size(0);
++    int max_tail = (int)k_pool.size(0);
++    int hk_d = (int)(k_rot.size(1) * k_rot.size(2));
++    cudaStream_t stream = at::cuda::getCurrentCUDAStream();
++    kvarn_ingest_decode_kernel<<<1, 256, 0, stream>>>(
++        reinterpret_cast<const __half*>(k_rot.data_ptr<at::Half>()),
++        reinterpret_cast<const __half*>(v_rot.data_ptr<at::Half>()),
++        slot_mapping.data_ptr<int64_t>(),
++        reinterpret_cast<__half*>(k_pool.data_ptr<at::Half>()),
++        reinterpret_cast<__half*>(v_pool.data_ptr<at::Half>()),
++        block_to_tail.data_ptr<int32_t>(),
++        tail_to_bid.data_ptr<int32_t>(),
++        tail_alloc_ptr.data_ptr<int32_t>(),
++        flush_bids.data_ptr<int32_t>(),
++        flush_slots.data_ptr<int32_t>(),
++        T, max_tail, (int)group, hk_d
++    );
++}
++"""
++
++@lru_cache(maxsize=1)
++def _get_kvarn_decode_ext():
++    os.environ.setdefault("TORCH_CUDA_ARCH_LIST", "8.9")
++    return load_inline(
++        name="inkling2_kvarn_decode",
++        cpp_sources=[_KVARN_DECODE_CPP],
++        cuda_sources=[_KVARN_DECODE_CUDA],
++        functions=["kvarn_ingest_decode_cuda"],
++        extra_cuda_cflags=["-O3"],
++        verbose=False,
++    )
++
++
++@triton.jit
++def _kvarn_flush_decode_kernel(
++    KPool_ptr, VPool_ptr,
++    FlushBids_ptr, FlushSlots_ptr,
++    KeyCache_ptr, ValueCache_ptr,
++    stride_kp_s, stride_kp_g, stride_kp_h,
++    stride_kc_b, stride_kc_g, stride_kc_h,
++    stride_vc_b, stride_vc_g, stride_vc_h,
++    HK: tl.constexpr,
++    G: tl.constexpr,
++    D: tl.constexpr,
++    KEY_BITS: tl.constexpr,
++    VAL_BITS: tl.constexpr,
++    ITERATIONS: tl.constexpr,
++    CLIP_STD_MIN: tl.constexpr,
++    CLIP_STD_MAX: tl.constexpr,
++    LOG_S_MIN: tl.constexpr,
++    LOG_S_MAX: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    m = pid // (2 * HK)
++    bid = tl.load(FlushBids_ptr + m)
++    if bid < 0:
++        return
++    ts = tl.load(FlushSlots_ptr + m)
++    rem = pid % (2 * HK)
++    is_v = rem // HK
++    h = rem % HK
++
++    r_offs = tl.arange(0, G)
++    c_offs = tl.arange(0, D)
++
++    if is_v == 0:
++        tile = tl.load(
++            KPool_ptr + ts * stride_kp_s + c_offs[None, :] * stride_kp_g + h * stride_kp_h + r_offs[:, None]
++        ).to(tl.float32)
++    else:
++        tile = tl.load(
++            VPool_ptr + ts * stride_kp_s + r_offs[:, None] * stride_kp_g + h * stride_kp_h + c_offs[None, :]
++        ).to(tl.float32)
++
++    log_s_col = tl.zeros([D], dtype=tl.float32)
++    log_s_row = tl.zeros([G], dtype=tl.float32)
++    cur = tile
++
++    col_mean0 = tl.sum(cur, axis=0) / G
++    col_var0 = tl.sum(cur * cur, axis=0) / G - col_mean0 * col_mean0
++    col_std0 = tl.sqrt(tl.maximum(col_var0 * G / (G - 1), 0.0))
++    row_mean0 = tl.sum(cur, axis=1) / D
++    row_var0 = tl.sum(cur * cur, axis=1) / D - row_mean0 * row_mean0
++    row_std0 = tl.sqrt(tl.maximum(row_var0 * D / (D - 1), 0.0))
++    imb_best = (
++        tl.max(col_std0) / tl.maximum(tl.min(col_std0), 1e-8)
++        + tl.max(row_std0) / tl.maximum(tl.min(row_std0), 1e-8)
++    )
++    sc_best = tl.exp(log_s_col)
++    sr_best = tl.exp(log_s_row)
++
++    for _ in tl.static_range(ITERATIONS):
++        col_mean = tl.sum(cur, axis=0) / G
++        col_var = tl.sum(cur * cur, axis=0) / G - col_mean * col_mean
++        col_std = tl.sqrt(tl.maximum(col_var * G / (G - 1), 0.0))
++        col_std_c = tl.maximum(tl.minimum(col_std, CLIP_STD_MAX), CLIP_STD_MIN)
++        log_s_col = tl.maximum(tl.minimum(log_s_col + tl.log(col_std_c), LOG_S_MAX), LOG_S_MIN)
++        cur = tile / tl.exp(log_s_col)[None, :] / tl.exp(log_s_row)[:, None]
++
++        row_mean = tl.sum(cur, axis=1) / D
++        row_var = tl.sum(cur * cur, axis=1) / D - row_mean * row_mean
++        row_std = tl.sqrt(tl.maximum(row_var * D / (D - 1), 0.0))
++        row_std_c = tl.maximum(tl.minimum(row_std, CLIP_STD_MAX), CLIP_STD_MIN)
++        log_s_row = tl.maximum(tl.minimum(log_s_row + tl.log(row_std_c), LOG_S_MAX), LOG_S_MIN)
++        s_col_lin = tl.exp(log_s_col)
++        s_row_lin = tl.exp(log_s_row)
++        cur = tile / s_col_lin[None, :] / s_row_lin[:, None]
++
++        col_mean_n = tl.sum(cur, axis=0) / G
++        col_var_n = tl.sum(cur * cur, axis=0) / G - col_mean_n * col_mean_n
++        col_std_n = tl.sqrt(tl.maximum(col_var_n * G / (G - 1), 0.0))
++        row_mean_n = tl.sum(cur, axis=1) / D
++        row_var_n = tl.sum(cur * cur, axis=1) / D - row_mean_n * row_mean_n
++        row_std_n = tl.sqrt(tl.maximum(row_var_n * D / (D - 1), 0.0))
++        imb = (
++            tl.max(col_std_n) / tl.maximum(tl.min(col_std_n), 1e-8)
++            + tl.max(row_std_n) / tl.maximum(tl.min(row_std_n), 1e-8)
++        )
++        better = imb <= imb_best
++        sc_best = tl.where(better, s_col_lin, sc_best)
++        sr_best = tl.where(better, s_row_lin, sr_best)
++        imb_best = tl.where(better, imb, imb_best)
++
++    balanced = tile / sc_best[None, :] / sr_best[:, None]
++
++    lo = tl.min(balanced, axis=1)
++    hi = tl.max(balanced, axis=1)
++    qmax = (1 << KEY_BITS) - 1 if is_v == 0 else (1 << VAL_BITS) - 1
++    rtn_s = tl.maximum((hi - lo) / qmax, 1e-10)
++    q = tl.extra.cuda.libdevice.rint((balanced - lo[:, None]) / rtn_s[:, None])
++    q = tl.maximum(tl.minimum(q, qmax), 0.0).to(tl.uint8)
++
++    if is_v == 0:
++        q_gd = tl.trans(q)
++        q_pairs = tl.reshape(q_gd, [G, D // 2, 2])
++        q_lo = tl.sum(tl.where(tl.arange(0, 2)[None, None, :] == 0, q_pairs, 0), axis=2)
++        q_hi = tl.sum(tl.where(tl.arange(0, 2)[None, None, :] == 1, q_pairs, 0), axis=2)
++        packed = (q_lo | (q_hi << 4)).to(tl.uint8)
++        k_offs = tl.arange(0, D // 2)
++        tl.store(KeyCache_ptr + bid * stride_kc_b + r_offs[:, None] * stride_kc_g + h * stride_kc_h + k_offs[None, :], packed)
++        sr_k_u16 = sc_best.to(tl.float16).to(tl.uint16, bitcast=True)
++        sc_k_u16 = (rtn_s * sr_best).to(tl.float16).to(tl.uint16, bitcast=True)
++        zp_k_u16 = (lo * sr_best).to(tl.float16).to(tl.uint16, bitcast=True)
++        vc_base = ValueCache_ptr + bid * stride_vc_b + r_offs * stride_vc_g + h * stride_vc_h
++        tl.store(vc_base + 52, (sr_k_u16 & 0xFF).to(tl.uint8))
++        tl.store(vc_base + 53, (sr_k_u16 >> 8).to(tl.uint8))
++        vc_d_base = ValueCache_ptr + bid * stride_vc_b + c_offs * stride_vc_g + h * stride_vc_h
++        tl.store(vc_d_base + 56, (sc_k_u16 & 0xFF).to(tl.uint8))
++        tl.store(vc_d_base + 57, (sc_k_u16 >> 8).to(tl.uint8))
++        tl.store(vc_d_base + 58, (zp_k_u16 & 0xFF).to(tl.uint8))
++        tl.store(vc_d_base + 59, (zp_k_u16 >> 8).to(tl.uint8))
++    else:
++        q_4 = tl.reshape(q, [G, D // 4, 4])
++        q_lo2 = q_4 & 3
++        b0 = tl.sum(tl.where(tl.arange(0, 4)[None, None, :] == 0, q_lo2, 0), axis=2)
++        b1 = tl.sum(tl.where(tl.arange(0, 4)[None, None, :] == 1, q_lo2, 0), axis=2)
++        b2 = tl.sum(tl.where(tl.arange(0, 4)[None, None, :] == 2, q_lo2, 0), axis=2)
++        b3 = tl.sum(tl.where(tl.arange(0, 4)[None, None, :] == 3, q_lo2, 0), axis=2)
++        lo2_packed = (b0 | (b1 << 2) | (b2 << 4) | (b3 << 6)).to(tl.uint8)
++        v_offs32 = tl.arange(0, D // 4)
++        vc_base_g = ValueCache_ptr + bid * stride_vc_b + r_offs[:, None] * stride_vc_g + h * stride_vc_h
++        tl.store(vc_base_g + v_offs32[None, :], lo2_packed)
++        if VAL_BITS == 3:
++            q_8 = tl.reshape(q, [G, D // 8, 8])
++            q_hi1 = (q_8 >> 2) & 1
++            hi_packed = tl.zeros([G, D // 8], dtype=tl.uint8)
++            for bit in tl.static_range(8):
++                hi_packed |= (tl.sum(tl.where(tl.arange(0, 8)[None, None, :] == bit, q_hi1, 0), axis=2) << bit).to(tl.uint8)
++            v_offs16 = tl.arange(0, D // 8) + 32
++            tl.store(vc_base_g + v_offs16[None, :], hi_packed)
++        sr_v_u16 = (rtn_s * sr_best).to(tl.float16).to(tl.uint16, bitcast=True)
++        zp_v_u16 = (lo * sr_best).to(tl.float16).to(tl.uint16, bitcast=True)
++        sc_v_u16 = sc_best.to(tl.float16).to(tl.uint16, bitcast=True)
++        vc_g = ValueCache_ptr + bid * stride_vc_b + r_offs * stride_vc_g + h * stride_vc_h
++        tl.store(vc_g + 48, (sr_v_u16 & 0xFF).to(tl.uint8))
++        tl.store(vc_g + 49, (sr_v_u16 >> 8).to(tl.uint8))
++        tl.store(vc_g + 50, (zp_v_u16 & 0xFF).to(tl.uint8))
++        tl.store(vc_g + 51, (zp_v_u16 >> 8).to(tl.uint8))
++        vc_d = ValueCache_ptr + bid * stride_vc_b + c_offs * stride_vc_g + h * stride_vc_h
++        tl.store(vc_d + 54, (sc_v_u16 & 0xFF).to(tl.uint8))
++        tl.store(vc_d + 55, (sc_v_u16 >> 8).to(tl.uint8))
++
++
+ class KVarNTailPool:
+     """Per-layer fp16 tail pool for partial (<128-token) blocks in rotated space."""
+ 
+@@ -284,6 +564,8 @@ class KVarNTailPool:
+         self.k_pool: torch.Tensor | None = None
+         self.v_pool: torch.Tensor | None = None
+         self.block_to_tail: torch.Tensor | None = None
++        self.tail_to_bid: torch.Tensor | None = None
++        self.tail_alloc_ptr: torch.Tensor | None = None
+         self._bid_to_slot: dict[int, int] = {}
+         self._free_slots: list[int] = list(range(max_tail_blocks - 1, -1, -1))
+ 
+@@ -296,6 +578,9 @@ class KVarNTailPool:
+             self.v_pool = torch.zeros(
+                 (self.max_tail_blocks, g, hk, d), dtype=torch.float16, device=device
+             )
++        if self.tail_to_bid is None:
++            self.tail_to_bid = torch.full((self.max_tail_blocks,), -1, dtype=torch.int32, device=device)
++            self.tail_alloc_ptr = torch.zeros((1,), dtype=torch.int32, device=device)
+         if self.block_to_tail is None or self.block_to_tail.shape[0] < num_blocks:
+             old = self.block_to_tail
+             new = torch.full((num_blocks,), -1, dtype=torch.int32, device=device)
+@@ -352,6 +637,52 @@ class KVarNTailPool:
+         k_rot = k_stage[:t_count].to(torch.float16) @ h
+         v_rot = v_stage[:t_count].to(torch.float16) @ h
+ 
++        if t_count <= 32 or torch.cuda.is_current_stream_capturing():
++            assert self.block_to_tail is not None and self.tail_to_bid is not None and self.tail_alloc_ptr is not None
++            fb = torch.empty((t_count,), dtype=torch.int32, device=dev)
++            fs = torch.empty((t_count,), dtype=torch.int32, device=dev)
++            _get_kvarn_decode_ext().kvarn_ingest_decode_cuda(
++                k_rot.contiguous(),
++                v_rot.contiguous(),
++                slot_mapping,
++                self.k_pool,
++                self.v_pool,
++                self.block_to_tail,
++                self.tail_to_bid,
++                self.tail_alloc_ptr,
++                fb,
++                fs,
++                self.cfg.group,
++            )
++            _kvarn_flush_decode_kernel[(t_count * 2 * self.num_kv_heads,)](
++                self.k_pool,
++                self.v_pool,
++                fb,
++                fs,
++                key_cache,
++                value_cache,
++                self.k_pool.stride(0),
++                self.k_pool.stride(1),
++                self.k_pool.stride(2),
++                key_cache.stride(0),
++                key_cache.stride(1),
++                key_cache.stride(2),
++                value_cache.stride(0),
++                value_cache.stride(1),
++                value_cache.stride(2),
++                HK=self.num_kv_heads,
++                G=self.cfg.group,
++                D=self.cfg.head_dim,
++                KEY_BITS=self.cfg.key_bits,
++                VAL_BITS=self.cfg.value_bits,
++                ITERATIONS=self.cfg.sinkhorn_iters,
++                CLIP_STD_MIN=1e-2,
++                CLIP_STD_MAX=1e2,
++                LOG_S_MIN=-2.3025850929940455,
++                LOG_S_MAX=2.3025850929940455,
++            )
++            return
++
+         slots_cpu = slot_mapping.tolist()
+         g = self.cfg.group
+ 
+diff --git a/vllm/models/inkling2/nvidia/ops/moe_gguf.py b/vllm/models/inkling2/nvidia/ops/moe_gguf.py
+index 3cc4e4cbd..a926225cc 100644
+--- a/vllm/models/inkling2/nvidia/ops/moe_gguf.py
++++ b/vllm/models/inkling2/nvidia/ops/moe_gguf.py
+@@ -21,7 +21,7 @@ from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+ 
+ from .gguf_tables import get_gguf_tables
+ 
+-_BLOCK_M = 16
++_BLOCK_M = 4
+ 
+ _MOE_CUDA_SRC = r"""
+ #include <torch/extension.h>
+@@ -54,9 +54,11 @@ __device__ __forceinline__ float warp_sum(float val) {
+     return val;
+ }
+ 
+-// Each warp computes 1 output column n for up to BLOCK_M (16) sorted rows of one expert.
+-// grid: (cdiv(N, 4), max_blocks), block: (32, 4)
+-constexpr int BLOCK_M = 16;
++// Each warp computes 1 output column n for up to BLOCK_M (4) sorted rows of one expert.
++// X for the tile's active tokens is staged in shared memory once across all 8 warps.
++// grid: (cdiv(N, 8), max_blocks), block: (32, 8)
++constexpr int BLOCK_M = 4;
++constexpr int WARPS_PER_BLOCK = 8;
+ 
+ template <int CODEC>
+ __global__ void gguf_moe_tiled_kernel(
+@@ -81,6 +83,7 @@ __global__ void gguf_moe_tiled_kernel(
+     const uint32_t* __restrict__ iq3xxs_grid,
+     const uint32_t* __restrict__ iq3s_grid
+ ) {
++    (void)kmask;
+     int tile_m = blockIdx.y;
+     int num_padded = num_tokens_post_padded[0];
+     if (tile_m * BLOCK_M >= num_padded) return;
+@@ -88,10 +91,8 @@ __global__ void gguf_moe_tiled_kernel(
+     int expert = expert_ids[tile_m];
+     if (expert < 0) return;
+ 
+-    int n = blockIdx.x * blockDim.y + threadIdx.y;
+-    if (n >= N) return;
++    extern __shared__ __nv_bfloat16 sX[];
+ 
+-    int lane = threadIdx.x;
+     int32_t tok_idx[BLOCK_M];
+     int32_t out_idx[BLOCK_M];
+     #pragma unroll
+@@ -102,302 +103,254 @@ __global__ void gguf_moe_tiled_kernel(
+         out_idx[m] = valid ? s : -1;
+     }
+ 
++    int tid = threadIdx.y * 32 + threadIdx.x;
++    int num_threads = WARPS_PER_BLOCK * 32;
++    int k_vec = K >> 3;
++    for (int m = 0; m < BLOCK_M; ++m) {
++        if (tok_idx[m] >= 0) {
++            const uint4* src = reinterpret_cast<const uint4*>(X + (int64_t)tok_idx[m] * K);
++            uint4* dst = reinterpret_cast<uint4*>(sX + m * K);
++            for (int i = tid; i < k_vec; i += num_threads) {
++                dst[i] = src[i];
++            }
++        }
++    }
++    __syncthreads();
++
++    int n = blockIdx.x * WARPS_PER_BLOCK + threadIdx.y;
++    if (n >= N) return;
++
++    int lane = threadIdx.x;
+     float acc[BLOCK_M];
+     #pragma unroll
+     for (int m = 0; m < BLOCK_M; ++m) acc[m] = 0.0f;
+ 
+     const uint8_t* w_row = W_raw + ((int64_t)expert * N + n) * row_bytes;
+ 
++    auto dot8 = [&](int m, int k_off, const float* w8) -> float {
++        const uint4 v = *reinterpret_cast<const uint4*>(sX + m * K + k_off);
++        const __nv_bfloat16* xb = reinterpret_cast<const __nv_bfloat16*>(&v);
++        float s = 0.0f;
++        #pragma unroll
++        for (int j = 0; j < 8; ++j) s += __bfloat162float(xb[j]) * w8[j];
++        return s;
++    };
++
+     if constexpr (CODEC == 42) { // Q2_0: 64 elems, 18B
+-        int nb = K / 64;
+-        for (int b = lane; b < nb; b += 32) {
++        int ntasks = (K / 64) * 4;
++        for (int task = lane; task < ntasks; task += 32) {
++            int b = task >> 2;
++            int q4 = task & 3;
+             const uint8_t* p = w_row + b * 18;
+             float d = fp16_bits_to_f32(load_u16(p));
+-            const uint8_t* qs = p + 2;
+-            int k0 = b * 64;
+-            float w_vals[64];
++            const uint8_t* qs = p + 2 + q4 * 4;
++            int k0 = b * 64 + q4 * 16;
++            float w_vals[16];
+             #pragma unroll
+-            for (int j = 0; j < 16; ++j) {
++            for (int j = 0; j < 4; ++j) {
+                 uint8_t byte = qs[j];
+-                w_vals[j * 4 + 0] = (float)((int)((byte >> 0) & 3) - 1) * d;
+-                w_vals[j * 4 + 1] = (float)((int)((byte >> 2) & 3) - 1) * d;
+-                w_vals[j * 4 + 2] = (float)((int)((byte >> 4) & 3) - 1) * d;
+-                w_vals[j * 4 + 3] = (float)((int)((byte >> 6) & 3) - 1) * d;
++                w_vals[j * 4 + 0] = (float)((int)((byte >> 0) & 3) - 1);
++                w_vals[j * 4 + 1] = (float)((int)((byte >> 2) & 3) - 1);
++                w_vals[j * 4 + 2] = (float)((int)((byte >> 4) & 3) - 1);
++                w_vals[j * 4 + 3] = (float)((int)((byte >> 6) & 3) - 1);
+             }
+             #pragma unroll
+             for (int m = 0; m < BLOCK_M; ++m) {
+-                if (tok_idx[m] >= 0) {
+-                    const __nv_bfloat16* xm = X + (int64_t)tok_idx[m] * K + k0;
+-                    float s = 0.0f;
+-                    #pragma unroll
+-                    for (int j = 0; j < 64; ++j) s += __bfloat162float(xm[j]) * w_vals[j];
+-                    acc[m] += s;
+-                }
++                if (tok_idx[m] >= 0) acc[m] += d * (dot8(m, k0, w_vals) + dot8(m, k0 + 8, w_vals + 8));
+             }
+         }
+     } else if constexpr (CODEC == 20) { // IQ4_NL: 32 elems, 18B
+-        int nb = K / 32;
+-        for (int b = lane; b < nb; b += 32) {
++        int ntasks = (K / 32) * 2;
++        for (int task = lane; task < ntasks; task += 32) {
++            int b = task >> 1;
++            int half = task & 1;
+             const uint8_t* p = w_row + b * 18;
+             float d = fp16_bits_to_f32(load_u16(p));
+             const uint8_t* qs = p + 2;
+-            int k0 = b * 32;
+-            float w_vals[32];
+-            #pragma unroll
+-            for (int j = 0; j < 16; ++j) {
+-                uint8_t q = qs[j];
+-                w_vals[j + 0]  = d * (float)kvalues[q & 0xF];
+-                w_vals[j + 16] = d * (float)kvalues[q >> 4];
++            int k0 = b * 32 + half * 16;
++            float w_vals[16];
++            if (half == 0) {
++                #pragma unroll
++                for (int j = 0; j < 16; ++j) w_vals[j] = (float)__ldg(&kvalues[qs[j] & 0xF]);
++            } else {
++                #pragma unroll
++                for (int j = 0; j < 16; ++j) w_vals[j] = (float)__ldg(&kvalues[qs[j] >> 4]);
+             }
+             #pragma unroll
+             for (int m = 0; m < BLOCK_M; ++m) {
+-                if (tok_idx[m] >= 0) {
+-                    const __nv_bfloat16* xm = X + (int64_t)tok_idx[m] * K + k0;
+-                    float s = 0.0f;
+-                    #pragma unroll
+-                    for (int j = 0; j < 32; ++j) s += __bfloat162float(xm[j]) * w_vals[j];
+-                    acc[m] += s;
+-                }
++                if (tok_idx[m] >= 0) acc[m] += d * (dot8(m, k0, w_vals) + dot8(m, k0 + 8, w_vals + 8));
+             }
+         }
+     } else if constexpr (CODEC == 19) { // IQ1_S: 256 elems, 50B
+-        int nb = K / 256;
+-        for (int b = lane; b < nb; b += 32) {
++        int ntasks = (K / 256) * 8;
++        for (int task = lane; task < ntasks; task += 32) {
++            int b = task >> 3;
++            int ib = task & 7;
+             const uint8_t* p = w_row + b * 50;
+             float d = fp16_bits_to_f32(load_u16(p));
+-            const uint8_t* qs = p + 2;
+-            const uint8_t* qh = p + 34;
+-            int k0 = b * 256;
+-            for (int ib = 0; ib < 8; ++ib) {
+-                uint16_t qhi = load_u16(qh + 2 * ib);
+-                float dl = d * (float)(2 * ((qhi >> 12) & 7) + 1);
+-                float delta = (qhi & 0x8000) ? -0.125f : 0.125f;
+-                float w_vals[32];
+-                for (int l = 0; l < 4; ++l) {
+-                    uint64_t gv = __ldg(&iq1s_grid[qs[l] | (((qhi >> (3 * l)) & 7) << 8)]);
+-                    const int8_t* g = reinterpret_cast<const int8_t*>(&gv);
+-                    #pragma unroll
+-                    for (int j = 0; j < 8; ++j) w_vals[l * 8 + j] = dl * ((float)g[j] + delta);
+-                }
+-                qs += 4;
++            const uint8_t* qs = p + 2 + ib * 4;
++            uint16_t qhi = load_u16(p + 34 + 2 * ib);
++            float dl = d * (float)(2 * ((qhi >> 12) & 7) + 1);
++            float delta = (qhi & 0x8000) ? -0.125f : 0.125f;
++            int k0 = b * 256 + ib * 32;
++            #pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                uint64_t gv = __ldg(&iq1s_grid[qs[l] | (((qhi >> (3 * l)) & 7) << 8)]);
++                const int8_t* g = reinterpret_cast<const int8_t*>(&gv);
++                float w8[8];
++                #pragma unroll
++                for (int j = 0; j < 8; ++j) w8[j] = (float)g[j] + delta;
+                 #pragma unroll
+                 for (int m = 0; m < BLOCK_M; ++m) {
+-                    if (tok_idx[m] >= 0) {
+-                        const __nv_bfloat16* xm = X + (int64_t)tok_idx[m] * K + k0 + ib * 32;
+-                        float s = 0.0f;
+-                        #pragma unroll
+-                        for (int j = 0; j < 32; ++j) s += __bfloat162float(xm[j]) * w_vals[j];
+-                        acc[m] += s;
+-                    }
++                    if (tok_idx[m] >= 0) acc[m] += dl * dot8(m, k0 + l * 8, w8);
+                 }
+             }
+         }
+     } else if constexpr (CODEC == 16) { // IQ2_XXS: 256 elems, 66B
+-        int nb = K / 256;
+-        for (int b = lane; b < nb; b += 32) {
++        int ntasks = (K / 256) * 8;
++        for (int task = lane; task < ntasks; task += 32) {
++            int b = task >> 3;
++            int ib32 = task & 7;
+             const uint8_t* p = w_row + b * 66;
+             float d = fp16_bits_to_f32(load_u16(p));
+-            const uint8_t* qs = p + 2;
+-            int k0 = b * 256;
+-            for (int ib32 = 0; ib32 < 8; ++ib32) {
+-                uint32_t aux0 = load_u32(qs + 8 * ib32 + 0);
+-                uint32_t aux1 = load_u32(qs + 8 * ib32 + 4);
+-                const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(&aux0);
+-                float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+-                float w_vals[32];
+-                for (int l = 0; l < 4; ++l) {
+-                    uint64_t gv = __ldg(&iq2xxs_grid[aux8[l]]);
+-                    const uint8_t* g = reinterpret_cast<const uint8_t*>(&gv);
+-                    uint8_t signs = __ldg(&ksigns[(aux1 >> (7 * l)) & 127]);
+-                    #pragma unroll
+-                    for (int j = 0; j < 8; ++j) {
+-                        w_vals[l * 8 + j] = db * (float)g[j] * ((signs & kmask[j]) ? -1.0f : 1.0f);
+-                    }
+-                }
++            uint32_t aux0 = load_u32(p + 2 + 8 * ib32 + 0);
++            uint32_t aux1 = load_u32(p + 2 + 8 * ib32 + 4);
++            const uint8_t* aux8 = reinterpret_cast<const uint8_t*>(&aux0);
++            float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
++            int k0 = b * 256 + ib32 * 32;
++            #pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                uint64_t gv = __ldg(&iq2xxs_grid[aux8[l]]);
++                const uint8_t* g = reinterpret_cast<const uint8_t*>(&gv);
++                uint8_t signs = __ldg(&ksigns[(aux1 >> (7 * l)) & 127]);
++                float w8[8];
++                #pragma unroll
++                for (int j = 0; j < 8; ++j) w8[j] = (float)g[j] * ((signs & (1 << j)) ? -1.0f : 1.0f);
+                 #pragma unroll
+                 for (int m = 0; m < BLOCK_M; ++m) {
+-                    if (tok_idx[m] >= 0) {
+-                        const __nv_bfloat16* xm = X + (int64_t)tok_idx[m] * K + k0 + ib32 * 32;
+-                        float s = 0.0f;
+-                        #pragma unroll
+-                        for (int j = 0; j < 32; ++j) s += __bfloat162float(xm[j]) * w_vals[j];
+-                        acc[m] += s;
+-                    }
++                    if (tok_idx[m] >= 0) acc[m] += db * dot8(m, k0 + l * 8, w8);
+                 }
+             }
+         }
+     } else if constexpr (CODEC == 17) { // IQ2_XS: 256 elems, 74B
+-        int nb = K / 256;
+-        for (int b = lane; b < nb; b += 32) {
++        int ntasks = (K / 256) * 8;
++        for (int task = lane; task < ntasks; task += 32) {
++            int b = task >> 3;
++            int ib32 = task & 7;
+             const uint8_t* p = w_row + b * 74;
+             float d = fp16_bits_to_f32(load_u16(p));
+             const uint8_t* qs = p + 2;
+-            const uint8_t* scales = p + 66;
+-            int k0 = b * 256;
+-            for (int ib32 = 0; ib32 < 8; ++ib32) {
+-                float db0 = d * (0.5f + (float)(scales[ib32] & 0xF)) * 0.25f;
+-                float db1 = d * (0.5f + (float)(scales[ib32] >> 4)) * 0.25f;
+-                float w_vals[32];
+-                for (int l = 0; l < 4; ++l) {
+-                    uint16_t q = load_u16(qs + 2 * (4 * ib32 + l));
+-                    uint64_t gv = __ldg(&iq2xs_grid[q & 511]);
+-                    const uint8_t* g = reinterpret_cast<const uint8_t*>(&gv);
+-                    uint8_t signs = __ldg(&ksigns[q >> 9]);
+-                    float db = (l < 2) ? db0 : db1;
+-                    #pragma unroll
+-                    for (int j = 0; j < 8; ++j) {
+-                        w_vals[l * 8 + j] = db * (float)g[j] * ((signs & kmask[j]) ? -1.0f : 1.0f);
+-                    }
+-                }
++            uint8_t sc = p[66 + ib32];
++            float db0 = d * (0.5f + (float)(sc & 0xF)) * 0.25f;
++            float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
++            int k0 = b * 256 + ib32 * 32;
++            #pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                uint16_t q = load_u16(qs + 2 * (4 * ib32 + l));
++                uint64_t gv = __ldg(&iq2xs_grid[q & 511]);
++                const uint8_t* g = reinterpret_cast<const uint8_t*>(&gv);
++                uint8_t signs = __ldg(&ksigns[q >> 9]);
++                float db = (l < 2) ? db0 : db1;
++                float w8[8];
++                #pragma unroll
++                for (int j = 0; j < 8; ++j) w8[j] = (float)g[j] * ((signs & (1 << j)) ? -1.0f : 1.0f);
+                 #pragma unroll
+                 for (int m = 0; m < BLOCK_M; ++m) {
+-                    if (tok_idx[m] >= 0) {
+-                        const __nv_bfloat16* xm = X + (int64_t)tok_idx[m] * K + k0 + ib32 * 32;
+-                        float s = 0.0f;
+-                        #pragma unroll
+-                        for (int j = 0; j < 32; ++j) s += __bfloat162float(xm[j]) * w_vals[j];
+-                        acc[m] += s;
+-                    }
++                    if (tok_idx[m] >= 0) acc[m] += db * dot8(m, k0 + l * 8, w8);
+                 }
+             }
+         }
+     } else if constexpr (CODEC == 22) { // IQ2_S: 256 elems, 82B
+-        int nb = K / 256;
+-        for (int b = lane; b < nb; b += 32) {
++        int ntasks = (K / 256) * 8;
++        for (int task = lane; task < ntasks; task += 32) {
++            int b = task >> 3;
++            int ib32 = task & 7;
+             const uint8_t* p = w_row + b * 82;
+             float d = fp16_bits_to_f32(load_u16(p));
+-            const uint8_t* qs = p + 2;
+-            const uint8_t* signs = p + 34;
+-            const uint8_t* qh = p + 66;
+-            const uint8_t* scales = p + 74;
+-            int k0 = b * 256;
+-            for (int ib32 = 0; ib32 < 8; ++ib32) {
+-                float db0 = d * (0.5f + (float)(scales[ib32] & 0xF)) * 0.25f;
+-                float db1 = d * (0.5f + (float)(scales[ib32] >> 4)) * 0.25f;
+-                float w_vals[32];
+-                for (int l = 0; l < 4; ++l) {
+-                    float dl = (l < 2) ? db0 : db1;
+-                    int idx = qs[l] | (((int)qh[ib32] << (8 - 2 * l)) & 0x300);
+-                    uint64_t gv = __ldg(&iq2s_grid[idx]);
+-                    const uint8_t* g = reinterpret_cast<const uint8_t*>(&gv);
+-                    #pragma unroll
+-                    for (int j = 0; j < 8; ++j) {
+-                        w_vals[l * 8 + j] = dl * (float)g[j] * ((signs[l] & kmask[j]) ? -1.0f : 1.0f);
+-                    }
+-                }
+-                qs += 4; signs += 4;
++            const uint8_t* qs = p + 2 + ib32 * 4;
++            const uint8_t* signs = p + 34 + ib32 * 4;
++            uint8_t qh = p[66 + ib32];
++            uint8_t sc = p[74 + ib32];
++            float db0 = d * (0.5f + (float)(sc & 0xF)) * 0.25f;
++            float db1 = d * (0.5f + (float)(sc >> 4)) * 0.25f;
++            int k0 = b * 256 + ib32 * 32;
++            #pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                float dl = (l < 2) ? db0 : db1;
++                int idx = qs[l] | (((int)qh << (8 - 2 * l)) & 0x300);
++                uint64_t gv = __ldg(&iq2s_grid[idx]);
++                const uint8_t* g = reinterpret_cast<const uint8_t*>(&gv);
++                uint8_t sg = signs[l];
++                float w8[8];
++                #pragma unroll
++                for (int j = 0; j < 8; ++j) w8[j] = (float)g[j] * ((sg & (1 << j)) ? -1.0f : 1.0f);
+                 #pragma unroll
+                 for (int m = 0; m < BLOCK_M; ++m) {
+-                    if (tok_idx[m] >= 0) {
+-                        const __nv_bfloat16* xm = X + (int64_t)tok_idx[m] * K + k0 + ib32 * 32;
+-                        float s = 0.0f;
+-                        #pragma unroll
+-                        for (int j = 0; j < 32; ++j) s += __bfloat162float(xm[j]) * w_vals[j];
+-                        acc[m] += s;
+-                    }
++                    if (tok_idx[m] >= 0) acc[m] += dl * dot8(m, k0 + l * 8, w8);
+                 }
+             }
+         }
+     } else if constexpr (CODEC == 18) { // IQ3_XXS: 256 elems, 98B
+-        int nb = K / 256;
+-        for (int b = lane; b < nb; b += 32) {
++        int ntasks = (K / 256) * 8;
++        for (int task = lane; task < ntasks; task += 32) {
++            int b = task >> 3;
++            int ib32 = task & 7;
+             const uint8_t* p = w_row + b * 98;
+             float d = fp16_bits_to_f32(load_u16(p));
+-            const uint8_t* qs = p + 2;
+-            const uint8_t* scales_and_signs = p + 66;
+-            int k0 = b * 256;
+-            for (int ib32 = 0; ib32 < 8; ++ib32) {
+-                uint32_t aux32 = load_u32(scales_and_signs + 4 * ib32);
+-                float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+-                float w_vals[32];
+-                for (int l = 0; l < 4; ++l) {
+-                    uint8_t signs = __ldg(&ksigns[(aux32 >> (7 * l)) & 127]);
+-                    uint32_t g1v = __ldg(&iq3xxs_grid[qs[2 * l + 0]]);
+-                    uint32_t g2v = __ldg(&iq3xxs_grid[qs[2 * l + 1]]);
+-                    const uint8_t* g1 = reinterpret_cast<const uint8_t*>(&g1v);
+-                    const uint8_t* g2 = reinterpret_cast<const uint8_t*>(&g2v);
+-                    #pragma unroll
+-                    for (int j = 0; j < 4; ++j) {
+-                        w_vals[l * 8 + j + 0] = db * (float)g1[j] * ((signs & kmask[j + 0]) ? -1.0f : 1.0f);
+-                        w_vals[l * 8 + j + 4] = db * (float)g2[j] * ((signs & kmask[j + 4]) ? -1.0f : 1.0f);
+-                    }
++            const uint8_t* qs = p + 2 + ib32 * 8;
++            uint32_t aux32 = load_u32(p + 66 + 4 * ib32);
++            float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
++            int k0 = b * 256 + ib32 * 32;
++            #pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                uint8_t signs = __ldg(&ksigns[(aux32 >> (7 * l)) & 127]);
++                uint32_t g1v = __ldg(&iq3xxs_grid[qs[2 * l + 0]]);
++                uint32_t g2v = __ldg(&iq3xxs_grid[qs[2 * l + 1]]);
++                const uint8_t* g1 = reinterpret_cast<const uint8_t*>(&g1v);
++                const uint8_t* g2 = reinterpret_cast<const uint8_t*>(&g2v);
++                float w8[8];
++                #pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    w8[j + 0] = (float)g1[j] * ((signs & (1 << (j + 0))) ? -1.0f : 1.0f);
++                    w8[j + 4] = (float)g2[j] * ((signs & (1 << (j + 4))) ? -1.0f : 1.0f);
+                 }
+-                qs += 8;
+                 #pragma unroll
+                 for (int m = 0; m < BLOCK_M; ++m) {
+-                    if (tok_idx[m] >= 0) {
+-                        const __nv_bfloat16* xm = X + (int64_t)tok_idx[m] * K + k0 + ib32 * 32;
+-                        float s = 0.0f;
+-                        #pragma unroll
+-                        for (int j = 0; j < 32; ++j) s += __bfloat162float(xm[j]) * w_vals[j];
+-                        acc[m] += s;
+-                    }
++                    if (tok_idx[m] >= 0) acc[m] += db * dot8(m, k0 + l * 8, w8);
+                 }
+             }
+         }
+     } else if constexpr (CODEC == 21) { // IQ3_S: 256 elems, 110B
+-        int nb = K / 256;
+-        for (int b = lane; b < nb; b += 32) {
++        int ntasks = (K / 256) * 8;
++        for (int task = lane; task < ntasks; task += 32) {
++            int b = task >> 3;
++            int ib32 = task & 7;
+             const uint8_t* p = w_row + b * 110;
+             float d = fp16_bits_to_f32(load_u16(p));
+-            const uint8_t* qs = p + 2;
+-            const uint8_t* qh = p + 66;
+-            const uint8_t* signs = p + 74;
+-            const uint8_t* scales = p + 106;
+-            int k0 = b * 256;
+-            for (int ib32 = 0; ib32 < 8; ib32 += 2) {
+-                float db1 = d * (float)(1 + 2 * (scales[ib32 / 2] & 0xF));
+-                float db2 = d * (float)(1 + 2 * (scales[ib32 / 2] >> 4));
+-                {
+-                    float w_vals[32];
+-                    for (int l = 0; l < 4; ++l) {
+-                        uint32_t g1v = __ldg(&iq3s_grid[qs[2 * l + 0] | (((int)qh[0] << (8 - 2 * l)) & 256)]);
+-                        uint32_t g2v = __ldg(&iq3s_grid[qs[2 * l + 1] | (((int)qh[0] << (7 - 2 * l)) & 256)]);
+-                        const uint8_t* g1 = reinterpret_cast<const uint8_t*>(&g1v);
+-                        const uint8_t* g2 = reinterpret_cast<const uint8_t*>(&g2v);
+-                        #pragma unroll
+-                        for (int j = 0; j < 4; ++j) {
+-                            w_vals[l * 8 + j + 0] = db1 * (float)g1[j] * ((signs[l] & kmask[j + 0]) ? -1.0f : 1.0f);
+-                            w_vals[l * 8 + j + 4] = db1 * (float)g2[j] * ((signs[l] & kmask[j + 4]) ? -1.0f : 1.0f);
+-                        }
+-                    }
+-                    #pragma unroll
+-                    for (int m = 0; m < BLOCK_M; ++m) {
+-                        if (tok_idx[m] >= 0) {
+-                            const __nv_bfloat16* xm = X + (int64_t)tok_idx[m] * K + k0 + ib32 * 32;
+-                            float s = 0.0f;
+-                            #pragma unroll
+-                            for (int j = 0; j < 32; ++j) s += __bfloat162float(xm[j]) * w_vals[j];
+-                            acc[m] += s;
+-                        }
+-                    }
++            const uint8_t* qs = p + 2 + ib32 * 8;
++            uint8_t qh = p[66 + ib32];
++            const uint8_t* signs = p + 74 + ib32 * 4;
++            uint8_t sc_byte = p[106 + (ib32 >> 1)];
++            int sc4 = (ib32 & 1) ? (sc_byte >> 4) : (sc_byte & 0xF);
++            float db = d * (float)(1 + 2 * sc4);
++            int k0 = b * 256 + ib32 * 32;
++            #pragma unroll
++            for (int l = 0; l < 4; ++l) {
++                uint32_t g1v = __ldg(&iq3s_grid[qs[2 * l + 0] | (((int)qh << (8 - 2 * l)) & 256)]);
++                uint32_t g2v = __ldg(&iq3s_grid[qs[2 * l + 1] | (((int)qh << (7 - 2 * l)) & 256)]);
++                const uint8_t* g1 = reinterpret_cast<const uint8_t*>(&g1v);
++                const uint8_t* g2 = reinterpret_cast<const uint8_t*>(&g2v);
++                uint8_t sg = signs[l];
++                float w8[8];
++                #pragma unroll
++                for (int j = 0; j < 4; ++j) {
++                    w8[j + 0] = (float)g1[j] * ((sg & (1 << (j + 0))) ? -1.0f : 1.0f);
++                    w8[j + 4] = (float)g2[j] * ((sg & (1 << (j + 4))) ? -1.0f : 1.0f);
+                 }
+-                qs += 8; signs += 4;
+-                {
+-                    float w_vals[32];
+-                    for (int l = 0; l < 4; ++l) {
+-                        uint32_t g1v = __ldg(&iq3s_grid[qs[2 * l + 0] | (((int)qh[1] << (8 - 2 * l)) & 256)]);
+-                        uint32_t g2v = __ldg(&iq3s_grid[qs[2 * l + 1] | (((int)qh[1] << (7 - 2 * l)) & 256)]);
+-                        const uint8_t* g1 = reinterpret_cast<const uint8_t*>(&g1v);
+-                        const uint8_t* g2 = reinterpret_cast<const uint8_t*>(&g2v);
+-                        #pragma unroll
+-                        for (int j = 0; j < 4; ++j) {
+-                            w_vals[l * 8 + j + 0] = db2 * (float)g1[j] * ((signs[l] & kmask[j + 0]) ? -1.0f : 1.0f);
+-                            w_vals[l * 8 + j + 4] = db2 * (float)g2[j] * ((signs[l] & kmask[j + 4]) ? -1.0f : 1.0f);
+-                        }
+-                    }
+-                    #pragma unroll
+-                    for (int m = 0; m < BLOCK_M; ++m) {
+-                        if (tok_idx[m] >= 0) {
+-                            const __nv_bfloat16* xm = X + (int64_t)tok_idx[m] * K + k0 + (ib32 + 1) * 32;
+-                            float s = 0.0f;
+-                            #pragma unroll
+-                            for (int j = 0; j < 32; ++j) s += __bfloat162float(xm[j]) * w_vals[j];
+-                            acc[m] += s;
+-                        }
+-                    }
++                #pragma unroll
++                for (int m = 0; m < BLOCK_M; ++m) {
++                    if (tok_idx[m] >= 0) acc[m] += db * dot8(m, k0 + l * 8, w8);
+                 }
+-                qh += 2; qs += 8; signs += 4;
+             }
+         }
+     }
+@@ -443,12 +396,13 @@ void gguf_moe_bmm_bf16(
+     const uint8_t* wptr = w_raw.data_ptr<uint8_t>();
+     __nv_bfloat16* yptr = reinterpret_cast<__nv_bfloat16*>(out.data_ptr<at::BFloat16>());
+ 
+-    dim3 block(32, 4);
+-    dim3 grid((N + 3) / 4, max_blocks);
++    dim3 block(32, WARPS_PER_BLOCK);
++    dim3 grid((N + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK, max_blocks);
++    size_t smem = BLOCK_M * (size_t)K * sizeof(__nv_bfloat16);
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+ 
+     #define LAUNCH_MOE(TYPE_ID) \
+-        gguf_moe_tiled_kernel<TYPE_ID><<<grid, block, 0, stream>>>( \
++        gguf_moe_tiled_kernel<TYPE_ID><<<grid, block, smem, stream>>>( \
+             xptr, wptr, yptr, \
+             sorted_ids.data_ptr<int32_t>(), expert_ids.data_ptr<int32_t>(), \
+             num_tokens_post_padded.data_ptr<int32_t>(), \
+@@ -506,7 +460,7 @@ def _get_moe_ext():
+         cpp_sources=[_MOE_CPP_DECL],
+         cuda_sources=[_MOE_CUDA_SRC],
+         functions=["gguf_moe_bmm_bf16"],
+-        extra_cuda_cflags=["-O3"],
++        extra_cuda_cflags=["-O3", "--use_fast_math"],
+         verbose=False,
+     )
+ 
+@@ -664,7 +618,7 @@ class GGUFExperts:
+         from .moe_sm90 import swiglu
+ 
+         tokens, topk = ids.shape
+-        if tokens > 16:
++        if tokens > 32 and not torch.cuda.is_current_stream_capturing():
+             return self._prefill_cublas(x, ids, weights, src2dst, gate_cap, up_cap)
+         rows = tokens * topk
+         alignment = moe_align_block_size(

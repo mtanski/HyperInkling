@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Presets: RECIPE=balanced (default) | max-context | subagents | fp8
+# Presets: RECIPE=balanced (default) | max-context | subagents | fp8 | fast-190
 RECIPE=${RECIPE:-balanced}
 case "$RECIPE" in
 balanced)
@@ -28,6 +28,9 @@ subagents)
     HYPERINKLING_ATTN_W8=${HYPERINKLING_ATTN_W8:-1}
     HYPERINKLING_HEAD_W8=${HYPERINKLING_HEAD_W8:-1}
     ;;
+fast-190)
+    exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/start.sh"
+    ;;
 fp8)
     HYPERINKLING_KVARN=${HYPERINKLING_KVARN:-0}
     SPEC=${SPEC:-dflash2}
@@ -37,7 +40,7 @@ fp8)
     HYPERINKLING_HEAD_W8=${HYPERINKLING_HEAD_W8:-1}
     ;;
 *)
-    echo "Unknown RECIPE='$RECIPE' (use: balanced, max-context, subagents, fp8)" >&2
+    echo "Unknown RECIPE='$RECIPE' (use: balanced, max-context, subagents, fp8, fast-190)" >&2
     exit 1
     ;;
 esac
@@ -85,9 +88,6 @@ if [ "$kv_offload" -gt 0 ]; then
 fi
 if [ "$SPEC" = dflash2 ] && [ -d "$DFLASH2_MODEL" ]; then
     extra+=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$DFLASH2_MODEL\",\"num_speculative_tokens\":7,\"num_speculative_tokens_per_batch_size\":[[1,2,4],[3,8,3]],\"draft_sample_method\":\"probabilistic\"}")
-fi
-if [ "$HYPERINKLING_KVARN" != "0" ]; then
-    extra+=(-cc.cudagraph_mode=PIECEWISE)
 fi
 
 echo "Starting GGUF recipe=$RECIPE: model=$MODEL port=$PORT kvarn=$HYPERINKLING_KVARN spec=$SPEC max_len=$MAX_LEN seqs=$MAX_SEQS kv_offload=${kv_offload}GiB"

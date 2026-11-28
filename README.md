@@ -1,20 +1,20 @@
 # HyperInkling (RTX 4090 / GGUF + KVarN Fork)
 
 > **Fork highlights — tuned for RTX 4090 (`sm_89`, 24 GB VRAM) + GGUF + KVarN:**
-> - **Native mixed-precision GGUF** (`patches/vllm-hyperinkling-gguf.patch`): 13 GGML codecs (`Q8_0`, `Q2_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_NL/XS`), CUDA `BLOCK_M=4` grouped MoE BMM + `W8Linear` INT8 attention/head promotion + Breakable CUDA graphs.
-> - **KVarN `K4V3` KV-cache quantization** (`patches/vllm-hyperinkling-kvarn.patch`): Compresses the 8 global attention caches to **128 B/token** (`4-bit K` + `2+1` split-plane `3-bit V`, Hadamard + log-domain Sinkhorn, **2.0× vs `fp8`**), unlocking full **1M+ context** in 24 GB VRAM.
+> - **Themed vLLM patches** (`patches/`): `01-gguf-core.patch` (GGUF v3 + 13 CUDA codecs), `02-kvarn-kv.patch` (KVarN `K4V3`/`K4V2` 128 B/tok KV), `03-gguf-kvarn-perf.patch` (`ATTN/HEAD_W8`, shared-mem 32-lane MoE kernel, zero-sync `KVarN` + `FULL` CUDA graphs).
+> - **4.0× GGUF decode speedup (`29.3 -> 116.2 tok/s`)** with **1.89× KV capacity vs `fp8`** (`830,576` tokens in 24 GB VRAM).
 >
 > **Recipes (`RECIPE=<name> ./start-gguf.sh`):**
 >
-> | Recipe | KV / Spec / INT8 | Max Context (24 GB) | Measured Decode | Best For |
+> | Recipe | KV / Spec / Quant | Max Context (24 GB) | Measured Decode | Best For |
 > | --- | --- | --- | --- | --- |
-> | **`balanced`** *(default)* | `KVarN k4v3` + `DFlash2` + `ATTN/HEAD_W8` | **~871K** (`871,537` tok) | **~59–65 tok/s** | Daily coding & long-context agents |
-> | **`max-context`** | `KVarN k4v3`, no spec | **1M+** (`1,052,452` tok) | ~29 tok/s | Full 1M single-request or 2× 524K in VRAM |
-> | **`subagents`** | `KVarN k4v3` + `DFlash2` + `MAX_SEQS=4` | **4× 200K** concurrent | ~59–65 tok/s (1 seq) | Parallel subagents in VRAM without offload |
-> | **`fp8`** | `fp8` KV + `DFlash2` + `FULL` graphs | ~500K+ | Baseline `fp8` | Maximum KV precision / full-graph decode |
+> | **`balanced`** *(default)* | `KVarN k4v3` + `DFlash2` + `FULL` graphs + `ATTN/HEAD_W8` | **~831K** (`830,576` tok) | **~110–116 tok/s** | Daily coding & long-context agents |
+> | **`max-context`** | `KVarN k4v3`, no spec | **1M+** (`1,052,452` tok) | ~34 tok/s | Full 1M single-request or 2× 524K in VRAM |
+> | **`subagents`** | `KVarN k4v3` + `DFlash2` + `MAX_SEQS=4` | **4× 200K** concurrent | **~110–116 tok/s** (1 seq) | Parallel subagents in VRAM without offload |
+> | **`fp8`** | `fp8` KV + `DFlash2` + `FULL` graphs | ~440K (`439,865` tok) | **~114–117 tok/s** | Maximum KV precision |
+> | **`fast-190`** | `W4A16-g128-gptq` (`./start.sh`) + `DFlash2`/`DSpark` | ~349K | **~188–267 tok/s** | Maximum single-request tok/s |
 >
 > See **[docs/GGUF.md](docs/GGUF.md)** for implementation notes, A/B benchmarks, and manual flags.
-
 ---
 
 **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Thinking Machines

@@ -45,7 +45,7 @@ Measured memory on an RTX 4090 (24 GB VRAM) with `IQ3_S.gguf`:
 
 ---
 
-## 3. KVarN KV-Cache Quantization (`patches/vllm-hyperinkling-kvarn.patch`)
+## 3. KVarN KV-Cache Quantization (`patches/02-kvarn-kv.patch` + `patches/03-gguf-kvarn-perf.patch`)
 
 - **`vllm/models/inkling2/nvidia/ops/kvarn_kv.py`**: Adapts `huawei-csl/KVarN` to Inkling-2's 8 global attention caches (`GROUP=128`, `D=128`, `SLOT_BYTES=64`, `131,072 B/page` matching `sconv` pages with zero padding).
   - **Keys (4-bit):** Sylvester Hadamard rotation + 8-iter log-domain Sinkhorn + per-channel asymmetric RTN.
@@ -62,20 +62,25 @@ Measured memory on an RTX 4090 (24 GB VRAM) with `IQ3_S.gguf`:
 
 ### Presets (`RECIPE=` in `start-gguf.sh`)
 
-| Preset (`RECIPE=...`) | KV Cache | Speculative (`DFlash2`) | W8 (`ATTN_W8` + `HEAD_W8`) | Measured KV Pool (RTX 4090) | Measured Decode |
+| Preset (`RECIPE=...`) | KV Cache | Speculative | W8 / Quant | Measured KV Pool (RTX 4090) | Measured Decode |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`balanced`** (default) | `KVarN k4v3` | On | On | `871,537` tok (`max_model_len=871424`) | **58.6–64.6 tok/s** |
-| **`max-context`** | `KVarN k4v3` | Off | `HEAD_W8` only | `1,052,452` tok (**1M**) | ~34 tok/s |
-| **`subagents`** | `KVarN k4v3` | On | On | `871,537` tok (`max_num_seqs=4`) | ~59–65 tok/s |
-| **`fp8`** | `fp8` | Off | Off | `~574K–584K` tok | ~30 tok/s |
+| **`balanced`** (default) | `KVarN k4v3` (`FULL` graphs) | `DFlash2` | `ATTN/HEAD_W8` + `IQ3_S` | `830,576` tok (`max_model_len=830464`) | **110.0–116.2 tok/s** |
+| **`max-context`** | `KVarN k4v3` | Off | `IQ3_S` | `1,052,452` tok (**1M**) | ~34 tok/s |
+| **`subagents`** | `KVarN k4v3` (`FULL` graphs) | `DFlash2` | `ATTN/HEAD_W8` + `IQ3_S` | `830,576` tok (`max_num_seqs=4`) | **~110–116 tok/s** |
+| **`fp8`** | `fp8` (`FULL` graphs) | `DFlash2` | `ATTN/HEAD_W8` + `IQ3_S` | `439,865` tok | **113.7–116.6 tok/s** |
+| **`fast-190`** | `fp8` (`FULL` graphs) | `DFlash2`/`DSpark` | `W4A16-g128-gptq` (`./start.sh`) | ~349K | **188–267 tok/s** |
 
-Also in `vllm/models/inkling2/nvidia/ops/moe_gguf.py`, `BLOCK_M=4` (down from `16`) reduces wasted shared-memory / thread-tile work during MoE decode (`1..4` tokens/step). Together with `DFlash2` (`4.54` tok/step, `86%` pos-0 acceptance), `HYPERINKLING_HEAD_W8=1`, and `HYPERINKLING_ATTN_W8=1`, decode throughput rose from `29.3 tok/s` to **58.6–64.6 tok/s** on RTX 4090.
+Key optimizations in `patches/03-gguf-kvarn-perf.patch` (`29.3 -> 116.2 tok/s`):
+- **`GGUFExperts` shared-memory + 32-lane sub-block MoE kernel** (`moe_gguf.py`): `BLOCK_M=4`, `WARPS_PER_BLOCK=8`, staging `X` in shared memory, and splitting 256-elem superblocks across all 32 warp lanes (`48.10 ms -> 12.37 ms` at `M=5`).
+- **Zero-sync `KVarN` decode + `FULL` CUDA graphs** (`kvarn_kv.py`): GPU-only `kvarn_ingest_decode_cuda` + conditional Triton `_kvarn_flush_decode_kernel` removes `slot_mapping.tolist()` syncs and unlocks `FULL` CUDA graphs (`98.1 -> 116.2 tok/s`).
+- **`HYPERINKLING_ATTN_W8=1` + `HYPERINKLING_HEAD_W8=1` + `DFlash2`** (`attention.py`, `model.py`).
 
 ```bash
 RECIPE=balanced ./start-gguf.sh
 RECIPE=max-context ./start-gguf.sh
 RECIPE=subagents ./start-gguf.sh
 RECIPE=fp8 ./start-gguf.sh
+RECIPE=fast-190 ./start-gguf.sh   # uses W4A16-g128-gptq via start.sh
 ```
 
 ### A. Full 1M Single-Agent (`RECIPE=max-context`)

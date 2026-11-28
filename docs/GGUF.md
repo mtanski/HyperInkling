@@ -171,3 +171,19 @@ With `574,012` GPU KV tokens available, size `--max-model-len` to divide GPU KV 
 | 8 agents (code/chat) | `65536` (64K) | `8` | `~8.7x` concurrency in GPU VRAM |
 
 Keep `--max-num-batched-tokens 2048` (or `1024` to free ~20K more KV tokens) and `--enable-prefix-caching` so shared system prompts / tool definitions / repo context are stored once.
+
+---
+
+## 5. Mini Evals
+
+### Kernel Equivalence
+- **`GGUFExperts` (`moe_gguf.py` shared-memory + 32-lane sub-block MoE kernel):** Verified against the baseline kernel across all 8 MoE GGML codecs (`Q2_0`, `IQ4_NL`, `IQ1_S`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`) at `M=5` (`rel <= 0.00010`).
+- **Zero-sync `KVarN` decode (`kvarn_kv.py`):** Verified against `KVarNTailPool.ingest_and_flush` over `260` tokens crossing multiple `128`-token block flushes (`0` byte diff across `98,304` quantized V bytes; `29 / 131,072` 1-ULP bytes in K).
+
+### End-to-End Quality (`RECIPE=balanced`, `KVarN k4v3` + `FULL` CUDA graphs, `temperature=0.0`)
+| Check | Scope | Result |
+| --- | --- | --- |
+| **5.5K Needle Retrieval** | `5,488` prompt tokens (42+ `KVarN` 128-token blocks) | Exact `'9472-ALPHA'` (`finish=stop`, `77` tok) |
+| **Math Reasoning** | Multi-step arithmetic (`7*$3 + 6*$5`) | Exact `'Answer: $51'` (`finish=stop`, `106` tok) |
+| **Rust Codegen** | `binary_search(arr: &[i32], target: i32) -> Option<usize>` | Valid Rust + clean EOS (`finish=stop`, `393` tok) |
+| **256-tok Decode Throughput** | Rust `is_prime` (`3` runs, `DFlash2`) | **110.0–116.2 tok/s** (`2.20s` for `256` tok) |

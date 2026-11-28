@@ -20,6 +20,7 @@ services:
       - /usr/local/cuda:/usr/local/cuda:ro
       - ${GGUF_MODELS_DIR:-/home/mtanski/models}:/home/mtanski/models:ro
       - ${JIT_CACHE_DIR:-/home/mtanski/.cache}:/home/mtanski/.cache
+      - ${TRITON_CACHE_DIR:-/home/mtanski/.triton}:/home/mtanski/.triton
     deploy:
       resources:
         reservations:

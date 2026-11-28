@@ -2,6 +2,7 @@
 set -euo pipefail
 
 MODEL=/home/mtanski/models/inkling-2-mini-gguf
+DFLASH2_MODEL=${DFLASH2_MODEL:-/home/mtanski/hyperinkling/models/Inkling-2-Mini-DFlash2}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8080}
 
@@ -30,17 +31,26 @@ export HYPERINKLING_KVARN=${HYPERINKLING_KVARN:-k4v3}
 export HYPERINKLING_KV_KEEP_FREE_GIB=${HYPERINKLING_KV_KEEP_FREE_GIB:-2.5}
 export HYPERINKLING_EMBED_W8=${HYPERINKLING_EMBED_W8:-1}
 export HYPERINKLING_EMBED_UVA=${HYPERINKLING_EMBED_UVA:-1}
+export HYPERINKLING_HEAD_W8=${HYPERINKLING_HEAD_W8:-1}
+export HYPERINKLING_SPEC_ADAPTIVE=${HYPERINKLING_SPEC_ADAPTIVE-2,4,7}
+export HYPERINKLING_LOOKUP=${HYPERINKLING_LOOKUP-1}
+export HYPERINKLING_DRAFT_W4=${HYPERINKLING_DRAFT_W4:-1}
+export HYPERINKLING_DRAFT_KV_FP8=${HYPERINKLING_DRAFT_KV_FP8:-1}
 
 extra=()
 if [ "$kv_offload" -gt 0 ]; then
     extra+=(--kv-offloading-size "$kv_offload")
 fi
+SPEC=${SPEC:-dflash2}
+if [ "$SPEC" = dflash2 ] && [ -d "$DFLASH2_MODEL" ]; then
+    extra+=(--speculative-config "{\"method\":\"dflash\",\"model\":\"$DFLASH2_MODEL\",\"num_speculative_tokens\":7,\"num_speculative_tokens_per_batch_size\":[[1,2,4],[3,8,3]],\"draft_sample_method\":\"probabilistic\"}")
+fi
 
-echo "Starting GGUF+KVarN server: model=$MODEL port=$PORT kvarn=$HYPERINKLING_KVARN kv_offload=${kv_offload}GiB"
+echo "Starting GGUF+KVarN+Spec($SPEC) server: model=$MODEL port=$PORT kvarn=$HYPERINKLING_KVARN kv_offload=${kv_offload}GiB"
 exec /home/mtanski/hyperinkling/venv/bin/vllm serve "$MODEL" \
     --served-model-name inkling-2-mini local \
     --host "$HOST" --port "$PORT" \
-    --max-model-len "${MAX_LEN:-1048576}" \
+    --max-model-len "${MAX_LEN:--1}" \
     --max-num-seqs "${MAX_SEQS:-2}" \
     --max-num-batched-tokens "${NBT:-2048}" \
     --gpu-memory-utilization "${GPU_UTIL:-0.95}" \

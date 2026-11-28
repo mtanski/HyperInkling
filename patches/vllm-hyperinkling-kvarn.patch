@@ -313,6 +313,57 @@ index 18c1bee97..6b6262caf 100644
          if not use_sm100_kernels():
              rel_attention(
                  q[:nt],
+diff --git a/vllm/models/inkling2/nvidia/gguf_model.py b/vllm/models/inkling2/nvidia/gguf_model.py
+index 053d88af3..6626a450e 100644
+--- a/vllm/models/inkling2/nvidia/gguf_model.py
++++ b/vllm/models/inkling2/nvidia/gguf_model.py
+@@ -5,6 +5,7 @@
+ 
+ from __future__ import annotations
+ 
++import os
+ from dataclasses import dataclass
+ from typing import Any
+ 
+@@ -158,6 +159,13 @@ def load_inkling2_gguf(model: Any, gguf_path: str, device: str | torch.device =
+                 out_f, in_f = info.shape
+                 if gtype in (GGMLType.BF16, GGMLType.F16, GGMLType.F32):
+                     model.lm_head.weight.data[:out_f].copy_(raw.to(model.lm_head.weight.dtype))
++                elif os.environ.get("HYPERINKLING_HEAD_W8") == "1":
++                    from .ops.gguf_dequant import gguf_dequant_bf16
++                    from .ops.linear_w8 import W8Linear
++
++                    w_bf16 = gguf_dequant_bf16(raw.to(dev), int(gtype), (out_f, in_f))
++                    model.lm_head.hyperinkling_w8 = W8Linear(w_bf16)
++                    model.lm_head.weight.data = model.lm_head.weight.data.new_empty((0,))
+                 else:
+                     model.lm_head.inkling2_gguf = GGUFHeadWeight(
+                         w_raw=raw.to(dev),
+diff --git a/vllm/models/inkling2/nvidia/model.py b/vllm/models/inkling2/nvidia/model.py
+index d6113a5e5..4bcc10740 100644
+--- a/vllm/models/inkling2/nvidia/model.py
++++ b/vllm/models/inkling2/nvidia/model.py
+@@ -113,7 +113,7 @@ class Inkling2LogitsProcessor(LogitsProcessor):
+                 gguf.in_features,
+             ).float()
+             n = min(logits.shape[-1], self.org_vocab_size)
+-            return logits[..., :n]
++            return logits if n == logits.shape[-1] else logits[..., :n].contiguous()
+         from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+         from vllm.model_executor.layers.vocab_parallel_embedding import (
+             UnquantizedEmbeddingMethod,
+@@ -929,7 +929,10 @@ class Inkling2ForConditionalGeneration(
+                 return dequantize_int8(q[ids], scale[ids]).to(torch.bfloat16)
+ 
+             embed.forward = types.MethodType(forward, embed)
+-        if os.environ.get("HYPERINKLING_HEAD_W8") == "1":
++        if (
++            os.environ.get("HYPERINKLING_HEAD_W8") == "1"
++            and not hasattr(self.lm_head, "hyperinkling_w8")
++        ):
+             self.lm_head.hyperinkling_w8 = W8Linear(self.lm_head.weight.data)
+             # DSpark shares this head: its base logits and Markov fold read
+             # `hyperinkling_w8` too, so the bf16 rows can go.
 diff --git a/vllm/models/inkling2/nvidia/ops/kvarn_kv.py b/vllm/models/inkling2/nvidia/ops/kvarn_kv.py
 new file mode 100644
 index 000000000..0299c86a0
@@ -1006,3 +1057,16 @@ index 000000000..0299c86a0
 +        num_warps=8 if block_m >= 128 else 4,
 +        num_stages=2,
 +    )
+diff --git a/vllm/models/inkling2/nvidia/ops/moe_gguf.py b/vllm/models/inkling2/nvidia/ops/moe_gguf.py
+index 3cc4e4cbd..53047e9b0 100644
+--- a/vllm/models/inkling2/nvidia/ops/moe_gguf.py
++++ b/vllm/models/inkling2/nvidia/ops/moe_gguf.py
+@@ -664,7 +664,7 @@ class GGUFExperts:
+         from .moe_sm90 import swiglu
+ 
+         tokens, topk = ids.shape
+-        if tokens > 16:
++        if tokens > 32 and not torch.cuda.is_current_stream_capturing():
+             return self._prefill_cublas(x, ids, weights, src2dst, gate_cap, up_cap)
+         rows = tokens * topk
+         alignment = moe_align_block_size(

@@ -1,10 +1,19 @@
 # HyperInkling (RTX 4090 / GGUF + KVarN Fork)
 
 > **Fork highlights — tuned for RTX 4090 (`sm_89`, 24 GB VRAM) + GGUF + KVarN:**
-> - **Native mixed-precision GGUF support** (`patches/vllm-hyperinkling-gguf.patch`): 13 GGML codecs (`Q8_0`, `Q2_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_NL/XS`) with fused CUDA decode GEMV (`gguf_gemv_bf16`) + grouped MoE BMM (`gguf_moe_bmm_bf16`), cuBLAS prefill, and Breakable CUDA Graph capture/replay.
-> - **KVarN `K4V3` KV-cache quantization (`patches/vllm-hyperinkling-kvarn.patch`):** Compresses Inkling-2's 8 global attention KV caches to **128 B/token** (`4-bit K` + `2+1` split-plane `3-bit V`, Hadamard + log-domain Sinkhorn, **2.0× smaller than `fp8`**), fitting **`1,052,452` tokens** in 24 GB VRAM (`1.00×` full **1M** native context, or **2× 524K** concurrent subagents in VRAM without offloading).
-> - **Launcher:** [start-gguf.sh](start-gguf.sh) defaults to `HYPERINKLING_KVARN=k4v3`, `max_model_len=1048576`, `max_num_seqs=2`, and `fp8` SWA caches.
-> - See **[docs/GGUF.md](docs/GGUF.md)** for architecture details, A/B quality results, and tuning guides.
+> - **Native mixed-precision GGUF** (`patches/vllm-hyperinkling-gguf.patch`): 13 GGML codecs (`Q8_0`, `Q2_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_NL/XS`), CUDA `BLOCK_M=4` grouped MoE BMM + `W8Linear` INT8 attention/head promotion + Breakable CUDA graphs.
+> - **KVarN `K4V3` KV-cache quantization** (`patches/vllm-hyperinkling-kvarn.patch`): Compresses the 8 global attention caches to **128 B/token** (`4-bit K` + `2+1` split-plane `3-bit V`, Hadamard + log-domain Sinkhorn, **2.0× vs `fp8`**), unlocking full **1M+ context** in 24 GB VRAM.
+>
+> **Recipes (`RECIPE=<name> ./start-gguf.sh`):**
+>
+> | Recipe | KV / Spec / INT8 | Max Context (24 GB) | Measured Decode | Best For |
+> | --- | --- | --- | --- | --- |
+> | **`balanced`** *(default)* | `KVarN k4v3` + `DFlash2` + `ATTN/HEAD_W8` | **~871K** (`871,537` tok) | **~59–65 tok/s** | Daily coding & long-context agents |
+> | **`max-context`** | `KVarN k4v3`, no spec | **1M+** (`1,052,452` tok) | ~29 tok/s | Full 1M single-request or 2× 524K in VRAM |
+> | **`subagents`** | `KVarN k4v3` + `DFlash2` + `MAX_SEQS=4` | **4× 200K** concurrent | ~59–65 tok/s (1 seq) | Parallel subagents in VRAM without offload |
+> | **`fp8`** | `fp8` KV + `DFlash2` + `FULL` graphs | ~500K+ | Baseline `fp8` | Maximum KV precision / full-graph decode |
+>
+> See **[docs/GGUF.md](docs/GGUF.md)** for implementation notes, A/B benchmarks, and manual flags.
 
 ---
 

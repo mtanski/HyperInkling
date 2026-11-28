@@ -60,8 +60,26 @@ Measured memory on an RTX 4090 (24 GB VRAM) with `IQ3_S.gguf`:
 
 ## 4. Configuration Guides
 
-### A. Full 1M Single-Agent or 2× 524K Concurrent Subagents (`KVarN k4v3`, Default)
-With `HYPERINKLING_KVARN=k4v3` and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, `1,052,452` tokens fit directly in 24 GB VRAM (`start-gguf.sh` defaults):
+### Presets (`RECIPE=` in `start-gguf.sh`)
+
+| Preset (`RECIPE=...`) | KV Cache | Speculative (`DFlash2`) | W8 (`ATTN_W8` + `HEAD_W8`) | Measured KV Pool (RTX 4090) | Measured Decode |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **`balanced`** (default) | `KVarN k4v3` | On | On | `871,537` tok (`max_model_len=871424`) | **58.6–64.6 tok/s** |
+| **`max-context`** | `KVarN k4v3` | Off | `HEAD_W8` only | `1,052,452` tok (**1M**) | ~34 tok/s |
+| **`subagents`** | `KVarN k4v3` | On | On | `871,537` tok (`max_num_seqs=4`) | ~59–65 tok/s |
+| **`fp8`** | `fp8` | Off | Off | `~574K–584K` tok | ~30 tok/s |
+
+Also in `vllm/models/inkling2/nvidia/ops/moe_gguf.py`, `BLOCK_M=4` (down from `16`) reduces wasted shared-memory / thread-tile work during MoE decode (`1..4` tokens/step). Together with `DFlash2` (`4.54` tok/step, `86%` pos-0 acceptance), `HYPERINKLING_HEAD_W8=1`, and `HYPERINKLING_ATTN_W8=1`, decode throughput rose from `29.3 tok/s` to **58.6–64.6 tok/s** on RTX 4090.
+
+```bash
+RECIPE=balanced ./start-gguf.sh
+RECIPE=max-context ./start-gguf.sh
+RECIPE=subagents ./start-gguf.sh
+RECIPE=fp8 ./start-gguf.sh
+```
+
+### A. Full 1M Single-Agent (`RECIPE=max-context`)
+With `HYPERINKLING_KVARN=k4v3`, `DFLASH=0`, `ATTN_W8=0`, and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, `1,052,452` tokens fit directly in 24 GB VRAM:
 
 ```bash
 export PYTHONPATH=/path/to/hyperinkling-gguf/vllm

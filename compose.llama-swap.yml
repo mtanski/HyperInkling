@@ -13,6 +13,7 @@ services:
       stack: 67108864
     volumes:
       - ./venv:/home/mtanski/hyperinkling/venv:ro
+      - ./vllm:/home/mtanski/hyperinkling/vllm:ro
       - ./models:/home/mtanski/hyperinkling/models:ro
       - /home/mtanski/hyperinkling-gguf/vllm:/home/mtanski/hyperinkling-gguf/vllm:ro
       - /home/mtanski/.local/share/uv:/home/mtanski/.local/share/uv:ro

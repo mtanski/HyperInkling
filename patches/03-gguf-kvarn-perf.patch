@@ -102,7 +102,7 @@ index d6113a5e5..4bcc10740 100644
              # DSpark shares this head: its base logits and Markov fold read
              # `hyperinkling_w8` too, so the bf16 rows can go.
 diff --git a/vllm/models/inkling2/nvidia/ops/kvarn_kv.py b/vllm/models/inkling2/nvidia/ops/kvarn_kv.py
-index 0299c86a0..fea4505ef 100644
+index 0299c86a0..f8e36ffdd 100644
 --- a/vllm/models/inkling2/nvidia/ops/kvarn_kv.py
 +++ b/vllm/models/inkling2/nvidia/ops/kvarn_kv.py
 @@ -29,8 +29,11 @@ from __future__ import annotations
@@ -117,7 +117,7 @@ index 0299c86a0..fea4505ef 100644
  import torch
  
  from vllm.triton_utils import tl, triton
-@@ -274,6 +277,283 @@ def quantize_and_store_blocks(
+@@ -274,16 +277,295 @@ def quantize_and_store_blocks(
      value_cache.index_copy_(0, block_ids, v_blk)
  
  
@@ -150,8 +150,8 @@ index 0299c86a0..fea4505ef 100644
 +    int32_t* __restrict__ flush_slots,
 +    int T, int max_tail_blocks, int group, int hk_d
 +) {
-+    __shared__ int32_t s_slot[32];
-+    __shared__ int32_t s_off[32];
++    __shared__ int32_t s_slot[128];
++    __shared__ int32_t s_off[128];
 +
 +    if (threadIdx.x == 0) {
 +        int ptr = tail_alloc_ptr[0];
@@ -401,7 +401,11 @@ index 0299c86a0..fea4505ef 100644
  class KVarNTailPool:
      """Per-layer fp16 tail pool for partial (<128-token) blocks in rotated space."""
  
-@@ -284,6 +564,8 @@ class KVarNTailPool:
+-    def __init__(self, cfg: KVarNKVConfig, num_kv_heads: int, max_tail_blocks: int = 32):
++    def __init__(self, cfg: KVarNKVConfig, num_kv_heads: int, max_tail_blocks: int = 64):
+         self.cfg = cfg
+         self.num_kv_heads = num_kv_heads
+         self.max_tail_blocks = max_tail_blocks
          self.k_pool: torch.Tensor | None = None
          self.v_pool: torch.Tensor | None = None
          self.block_to_tail: torch.Tensor | None = None
@@ -410,17 +414,40 @@ index 0299c86a0..fea4505ef 100644
          self._bid_to_slot: dict[int, int] = {}
          self._free_slots: list[int] = list(range(max_tail_blocks - 1, -1, -1))
  
-@@ -296,6 +578,9 @@ class KVarNTailPool:
+@@ -296,9 +578,13 @@ class KVarNTailPool:
              self.v_pool = torch.zeros(
                  (self.max_tail_blocks, g, hk, d), dtype=torch.float16, device=device
              )
 +        if self.tail_to_bid is None:
 +            self.tail_to_bid = torch.full((self.max_tail_blocks,), -1, dtype=torch.int32, device=device)
 +            self.tail_alloc_ptr = torch.zeros((1,), dtype=torch.int32, device=device)
++        cap = max(num_blocks, 32768)
          if self.block_to_tail is None or self.block_to_tail.shape[0] < num_blocks:
              old = self.block_to_tail
-             new = torch.full((num_blocks,), -1, dtype=torch.int32, device=device)
-@@ -352,6 +637,52 @@ class KVarNTailPool:
+-            new = torch.full((num_blocks,), -1, dtype=torch.int32, device=device)
++            new = torch.full((cap,), -1, dtype=torch.int32, device=device)
+             if old is not None:
+                 new[: old.shape[0]].copy_(old)
+             self.block_to_tail = new
+@@ -322,6 +608,8 @@ class KVarNTailPool:
+         self._bid_to_slot[bid] = slot
+         assert self.block_to_tail is not None
+         self.block_to_tail[bid] = slot
++        if self.tail_to_bid is not None:
++            self.tail_to_bid[slot] = bid
+         return slot
+ 
+     def _free_bid(self, bid: int) -> None:
+@@ -330,6 +618,8 @@ class KVarNTailPool:
+             self._free_slots.append(slot)
+             assert self.block_to_tail is not None
+             self.block_to_tail[bid] = -1
++            if self.tail_to_bid is not None:
++                self.tail_to_bid[slot] = -1
+ 
+     def ingest_and_flush(
+         self,
+@@ -352,6 +642,52 @@ class KVarNTailPool:
          k_rot = k_stage[:t_count].to(torch.float16) @ h
          v_rot = v_stage[:t_count].to(torch.float16) @ h
  
@@ -473,6 +500,87 @@ index 0299c86a0..fea4505ef 100644
          slots_cpu = slot_mapping.tolist()
          g = self.cfg.group
  
+@@ -379,6 +715,7 @@ class KVarNTailPool:
+         flush_bids: list[int] = []
+         flush_k: list[torch.Tensor] = []
+         flush_v: list[torch.Tensor] = []
++        partial_ranges: list[tuple[int, int]] = []
+ 
+         idx = 0
+         while idx < t_count:
+@@ -396,19 +733,11 @@ class KVarNTailPool:
+                 run_end += 1
+             run_len = run_end - idx
+             if off == 0 and run_len == g:
+-                self._free_bid(bid)
+                 flush_bids.append(bid)
+                 flush_k.append(k_rot[idx:run_end])
+                 flush_v.append(v_rot[idx:run_end])
+             else:
+-                ts = self._alloc_slot(bid)
+-                self.k_pool[ts, off : off + run_len].copy_(k_rot[idx:run_end])
+-                self.v_pool[ts, off : off + run_len].copy_(v_rot[idx:run_end])
+-                if off + run_len == g:
+-                    flush_bids.append(bid)
+-                    flush_k.append(self.k_pool[ts].clone())
+-                    flush_v.append(self.v_pool[ts].clone())
+-                    self._free_bid(bid)
++                partial_ranges.append((idx, run_end))
+             idx = run_end
+ 
+         if flush_bids:
+@@ -421,6 +750,51 @@ class KVarNTailPool:
+                 self.cfg,
+             )
+ 
++        for p_start, p_end in partial_ranges:
++            plen = p_end - p_start
++            fb = torch.empty((plen,), dtype=torch.int32, device=dev)
++            fs = torch.empty((plen,), dtype=torch.int32, device=dev)
++            _get_kvarn_decode_ext().kvarn_ingest_decode_cuda(
++                k_rot[p_start:p_end].contiguous(),
++                v_rot[p_start:p_end].contiguous(),
++                slot_mapping[p_start:p_end],
++                self.k_pool,
++                self.v_pool,
++                self.block_to_tail,
++                self.tail_to_bid,
++                self.tail_alloc_ptr,
++                fb,
++                fs,
++                self.cfg.group,
++            )
++            _kvarn_flush_decode_kernel[(plen * 2 * self.num_kv_heads,)](
++                self.k_pool,
++                self.v_pool,
++                fb,
++                fs,
++                key_cache,
++                value_cache,
++                self.k_pool.stride(0),
++                self.k_pool.stride(1),
++                self.k_pool.stride(2),
++                key_cache.stride(0),
++                key_cache.stride(1),
++                key_cache.stride(2),
++                value_cache.stride(0),
++                value_cache.stride(1),
++                value_cache.stride(2),
++                HK=self.num_kv_heads,
++                G=self.cfg.group,
++                D=self.cfg.head_dim,
++                KEY_BITS=self.cfg.key_bits,
++                VAL_BITS=self.cfg.value_bits,
++                ITERATIONS=self.cfg.sinkhorn_iters,
++                CLIP_STD_MIN=1e-2,
++                CLIP_STD_MAX=1e2,
++                LOG_S_MIN=-2.3025850929940455,
++                LOG_S_MAX=2.3025850929940455,
++            )
++
+ 
+ @triton.jit
+ def _rel_attention_kvarn_kernel(
 diff --git a/vllm/models/inkling2/nvidia/ops/moe_gguf.py b/vllm/models/inkling2/nvidia/ops/moe_gguf.py
 index 3cc4e4cbd..a926225cc 100644
 --- a/vllm/models/inkling2/nvidia/ops/moe_gguf.py

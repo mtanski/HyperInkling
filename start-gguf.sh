@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-# Presets: RECIPE=balanced (default) | max-context | subagents | fp8 | fast-190
+# Presets: RECIPE=balanced (default) | planning | max-context | subagents | fp8 | fast-190
 RECIPE=${RECIPE:-balanced}
 case "$RECIPE" in
 balanced)
@@ -28,6 +28,9 @@ subagents)
     HYPERINKLING_ATTN_W8=${HYPERINKLING_ATTN_W8:-1}
     HYPERINKLING_HEAD_W8=${HYPERINKLING_HEAD_W8:-1}
     ;;
+planning)
+    exec env PYTHONPATH=/home/mtanski/hyperinkling-gguf/vllm HYPERINKLING_KVARN=k4v3 KV_OFFLOAD_GB=${KV_OFFLOAD_GB:-0} "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/start.sh"
+    ;;
 fast-190)
     exec "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/start.sh"
     ;;
@@ -40,12 +43,12 @@ fp8)
     HYPERINKLING_HEAD_W8=${HYPERINKLING_HEAD_W8:-1}
     ;;
 *)
-    echo "Unknown RECIPE='$RECIPE' (use: balanced, max-context, subagents, fp8, fast-190)" >&2
+    echo "Unknown RECIPE='$RECIPE' (use: balanced, planning, max-context, subagents, fp8, fast-190)" >&2
     exit 1
     ;;
 esac
 
-MODEL=/home/mtanski/models/inkling-2-mini-gguf
+MODEL=${MODEL:-/home/mtanski/models/inkling-2-mini-gguf}
 DFLASH2_MODEL=${DFLASH2_MODEL:-/home/mtanski/hyperinkling/models/Inkling-2-Mini-DFlash2}
 HOST=${HOST:-127.0.0.1}
 PORT=${PORT:-8080}

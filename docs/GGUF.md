@@ -68,6 +68,7 @@ Measured memory on an RTX 4090 (24 GB VRAM) with `IQ3_S.gguf`:
 | **`max-context`** | `KVarN k4v3` | Off | `IQ3_S` | `1,052,452` tok (**1M**) | ~34 tok/s |
 | **`subagents`** | `KVarN k4v3` (`FULL` graphs) | `DFlash2` | `ATTN/HEAD_W8` + `IQ3_S` | `830,576` tok (`max_num_seqs=4`) | **~110–116 tok/s** |
 | **`fp8`** | `fp8` (`FULL` graphs) | `DFlash2` | `ATTN/HEAD_W8` + `IQ3_S` | `439,865` tok | **113.7–116.6 tok/s** |
+| **`planning`** | `KVarN k4v3` (`FULL` graphs) | `DFlash2` | `W4A16-g128-gptq` | `572,522` tok (**572K**) | **158.4–205.1 tok/s** |
 | **`fast-190`** | `fp8` (`FULL` graphs) | `DFlash2`/`DSpark` | `W4A16-g128-gptq` (`./start.sh`) | ~349K | **188–267 tok/s** |
 
 Key optimizations in `patches/03-gguf-kvarn-perf.patch` (`29.3 -> 116.2 tok/s`):
@@ -80,6 +81,7 @@ RECIPE=balanced ./start-gguf.sh
 RECIPE=max-context ./start-gguf.sh
 RECIPE=subagents ./start-gguf.sh
 RECIPE=fp8 ./start-gguf.sh
+RECIPE=planning ./start-gguf.sh   # 572K ctx @ 158-205 tok/s (W4A16 + KVarN k4v3)
 RECIPE=fast-190 ./start-gguf.sh   # uses W4A16-g128-gptq via start.sh
 ```
 

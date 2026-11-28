@@ -12,7 +12,8 @@
 > | **`max-context`** | `KVarN k4v3`, no spec | **1M+** (`1,052,452` tok) | ~34 tok/s | Full 1M single-request or 2× 524K in VRAM |
 > | **`subagents`** | `KVarN k4v3` + `DFlash2` + `MAX_SEQS=4` | **4× 200K** concurrent | **~110–116 tok/s** (1 seq) | Parallel subagents in VRAM without offload |
 > | **`fp8`** | `fp8` KV + `DFlash2` + `FULL` graphs | ~440K (`439,865` tok) | **~114–117 tok/s** | Maximum KV precision |
-> | **`fast-190`** | `W4A16-g128-gptq` (`./start.sh`) + `DFlash2`/`DSpark` | ~349K | **~188–267 tok/s** | Maximum single-request tok/s |
+> | **`planning`** | `W4A16-g128-gptq` + `KVarN k4v3` + `DFlash2` + `FULL` graphs | **~573K** (`572,522` tok) | **~158–205 tok/s** | **500K+ ctx @ 150+ tok/s** (min delta vs upstream) |
+| **`fast-190`** | `W4A16-g128-gptq` (`./start.sh`) + `DFlash2`/`DSpark` | ~349K | **~188–267 tok/s** | Maximum single-request tok/s |
 >
 > See **[docs/GGUF.md](docs/GGUF.md)** for implementation notes, A/B benchmarks, and manual flags.
 ---

@@ -2,6 +2,9 @@
 # built from ./vllm by scripts/build-image.sh with vllm/.dockerignore.
 *
 !start.sh
+!start-llama-swap.sh
+!llama-swap.yaml
+!start-gguf.sh
 !LICENSE
 !README.md
 !scripts/

@@ -11,13 +11,14 @@ services:
     ulimits:
       memlock: -1
       stack: 67108864
-    environment:
-      - HOME=/cache
-      - LLAMA_SWAP_LISTEN=0.0.0.0:8080
     volumes:
-      - ./models:/app/models:ro
+      - ./venv:/home/mtanski/hyperinkling/venv:ro
+      - ./models:/home/mtanski/hyperinkling/models:ro
+      - /home/mtanski/hyperinkling-gguf/vllm:/home/mtanski/hyperinkling-gguf/vllm:ro
+      - /home/mtanski/.local/share/uv:/home/mtanski/.local/share/uv:ro
+      - /usr/local/cuda:/usr/local/cuda:ro
       - ${GGUF_MODELS_DIR:-/home/mtanski/models}:/home/mtanski/models:ro
-      - ${JIT_CACHE_DIR:-/home/mtanski/.cache}:/cache/.cache
+      - ${JIT_CACHE_DIR:-/home/mtanski/.cache}:/home/mtanski/.cache
     deploy:
       resources:
         reservations:

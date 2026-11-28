@@ -1,6 +1,6 @@
 # Inkling-2 GGUF Support (`feat/inkling2-gguf`)
 
-Native GGUF inference support for `Inkling2LoopForConditionalGeneration` in vLLM / HyperInkling, targeting mixed-precision GGUF checkpoints such as `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF` (`IQ3_S`) on NVIDIA GPUs (tested on RTX 3090, `sm_86`, 24 GB VRAM).
+Native GGUF inference support for `Inkling2LoopForConditionalGeneration` in vLLM / HyperInkling, targeting mixed-precision GGUF checkpoints such as `ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF` (`IQ3_S`) on NVIDIA GPUs (tested on RTX 4090, `sm_89`, 24 GB VRAM).
 
 ---
 
@@ -38,7 +38,7 @@ Place the `.gguf` file alongside `config.json` (with `quantization_config` remov
 └── tokenizer_config.json
 ```
 
-Measured memory on an RTX 3090 (24 GB VRAM) with `IQ3_S.gguf`:
+Measured memory on an RTX 4090 (24 GB VRAM) with `IQ3_S.gguf`:
 - **Model weights:** `10.65 GiB` (vs `14.86 GiB` for `W4A16-g128-gptq`)
 - **KV cache (`fp8`, `gpu_memory_utilization=0.95`, `HYPERINKLING_KV_KEEP_FREE_GIB=2`, `max_num_batched_tokens=2048`):** `9.39–9.48 GiB` (**~574K–584K tokens** in GPU VRAM)
 

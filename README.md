@@ -1,4 +1,12 @@
-# HyperInkling
+# HyperInkling (RTX 4090 / GGUF Fork)
+
+> **Fork highlights — tuned for RTX 4090 (`sm_89`, 24 GB VRAM) + GGUF:**
+> - **Native mixed-precision GGUF support** (`patches/vllm-hyperinkling-gguf.patch`): 13 GGML codecs (`Q8_0`, `Q2_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_NL/XS`) with fused CUDA decode GEMV (`gguf_gemv_bf16`) + grouped MoE BMM (`gguf_moe_bmm_bf16`), cuBLAS prefill, and full Breakable CUDA Graph capture/replay.
+> - **~574K–584K context in 24 GB VRAM:** `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` loads in **10.65 GiB** (vs `14.86 GiB` for W4A16 GPTQ), leaving **9.39–9.48 GiB** for `fp8` KV cache.
+> - **Multi-agent & 0.5M configs:** Run a single agent at **584K**, **0.5M (`524,288`)** with `/dev/shm` KV offloading + prefix caching for overlapping subagents (`start-gguf.sh`), or **2× 256K / 4× 128K** concurrent subagents directly in VRAM.
+> - See **[docs/GGUF.md](docs/GGUF.md)** for architecture notes and tuning guides.
+
+---
 
 **[Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (Thinking Machines
 Lab, Apache-2.0) on one RTX 3090 / 3090 Ti, with vLLM.** Text and images (document pages),

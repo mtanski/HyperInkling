@@ -1,0 +1,15 @@
+# Containerized llama-swap + HyperInkling recipe switcher (single GPU)
+ARG LLAMA_SWAP_TAG=v277
+FROM ghcr.io/mostlygeek/llama-swap:${LLAMA_SWAP_TAG} AS swap-bin
+
+ARG BASE_IMAGE=hyperinkling:latest
+FROM ${BASE_IMAGE}
+
+COPY --from=swap-bin /app/llama-swap /usr/local/bin/llama-swap
+COPY start-gguf.sh llama-swap.yaml start-llama-swap.sh /app/
+RUN chmod +x /app/start-gguf.sh /app/start-llama-swap.sh
+
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
+    CMD python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=4)" || exit 1
+ENTRYPOINT ["/app/start-llama-swap.sh"]

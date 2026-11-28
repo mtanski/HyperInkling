@@ -1,0 +1,27 @@
+services:
+  hyperinkling-swap:
+    build:
+      context: .
+      dockerfile: Dockerfile.llama-swap
+    image: hyperinkling-swap:latest
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    environment:
+      - HOME=/cache
+      - LLAMA_SWAP_LISTEN=0.0.0.0:8080
+    volumes:
+      - ./models:/app/models:ro
+      - ${GGUF_MODELS_DIR:-/home/mtanski/models}:/home/mtanski/models:ro
+      - ${JIT_CACHE_DIR:-/home/mtanski/.cache}:/cache/.cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

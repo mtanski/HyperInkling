@@ -1,0 +1,42 @@
+healthCheckTimeout: 300
+startPort: 8100
+
+models:
+  inkling-2-mini:
+    aliases:
+      - local
+      - inkling-2-mini-planning
+    cmd: >-
+      env RECIPE=planning HOST=127.0.0.1 PORT=${PORT} DASHBOARD=0 WARMUP=0
+      /home/mtanski/hyperinkling/start-gguf.sh
+    proxy: http://127.0.0.1:${PORT}
+
+  inkling-2-mini-balanced:
+    cmd: >-
+      env RECIPE=balanced HOST=127.0.0.1 PORT=${PORT}
+      /home/mtanski/hyperinkling/start-gguf.sh
+    proxy: http://127.0.0.1:${PORT}
+
+  inkling-2-mini-max-context:
+    cmd: >-
+      env RECIPE=max-context HOST=127.0.0.1 PORT=${PORT}
+      /home/mtanski/hyperinkling/start-gguf.sh
+    proxy: http://127.0.0.1:${PORT}
+
+  inkling-2-mini-subagents:
+    cmd: >-
+      env RECIPE=subagents HOST=127.0.0.1 PORT=${PORT}
+      /home/mtanski/hyperinkling/start-gguf.sh
+    proxy: http://127.0.0.1:${PORT}
+
+  inkling-2-mini-fp8:
+    cmd: >-
+      env RECIPE=fp8 HOST=127.0.0.1 PORT=${PORT}
+      /home/mtanski/hyperinkling/start-gguf.sh
+    proxy: http://127.0.0.1:${PORT}
+
+  inkling-2-mini-fast:
+    cmd: >-
+      env RECIPE=fast-190 HOST=127.0.0.1 PORT=${PORT} DASHBOARD=0 WARMUP=0
+      /home/mtanski/hyperinkling/start-gguf.sh
+    proxy: http://127.0.0.1:${PORT}

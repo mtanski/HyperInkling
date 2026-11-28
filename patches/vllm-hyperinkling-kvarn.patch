@@ -1,0 +1,1008 @@
+diff --git a/vllm/models/inkling/nvidia/sconv_swa_attn.py b/vllm/models/inkling/nvidia/sconv_swa_attn.py
+index e1b0d455b..58771db54 100644
+--- a/vllm/models/inkling/nvidia/sconv_swa_attn.py
++++ b/vllm/models/inkling/nvidia/sconv_swa_attn.py
+@@ -331,11 +331,22 @@ class InklingConvState(nn.Module, AttentionLayerBase):
+             head_size_v=0,  # all 4 streams packed into head_size
+             dtype=self._dtype,
+         )
++        import os
++
++        hit_align = vllm_config.cache_config.block_size
++        if os.environ.get("HYPERINKLING_KVARN", "").strip().lower() not in (
++            "",
++            "0",
++            "false",
++            "off",
++            "no",
++        ):
++            hit_align = max(hit_align, 128)
+         return SconvStateManager.layer_config(
+             spec,
+             sliding_window=self.sliding_window,
+             num_speculative_tokens=vllm_config.num_speculative_tokens,
+             max_in_flight_steps=vllm_config.max_concurrent_batches,
+             num_lookahead_tokens=vllm_config.num_lookahead_tokens,
+-            hit_alignment_tokens=vllm_config.cache_config.block_size,
++            hit_alignment_tokens=hit_align,
+         )
+diff --git a/vllm/models/inkling2/nvidia/attention.py b/vllm/models/inkling2/nvidia/attention.py
+index 18c1bee97..6b6262caf 100644
+--- a/vllm/models/inkling2/nvidia/attention.py
++++ b/vllm/models/inkling2/nvidia/attention.py
+@@ -59,6 +59,14 @@ from .ops.attention import (
+     rel_decode_attention,
+ )
+ from .ops.attention_sm90 import MODE_OUT_LSE, rel_attention
++from .ops.kvarn_kv import (
++    MODE_OUT_LSE as KVARN_MODE_OUT_LSE,
++    MODE_PARTIAL as KVARN_MODE_PARTIAL,
++    KVarNTailPool,
++    get_hadamard,
++    get_kvarn_config,
++    rel_attention_kvarn,
++)
+ from .ops.linear import linear
+ from .ops.linear_w8 import W8Linear
+ from .ops.ll_gemm_sm120 import qkv_bmm, use_qkv_bmm
+@@ -118,6 +126,14 @@ def _kv_cache_layer_config(
+     head_dim: int,
+     sliding_window: int | None,
+ ) -> KVCacheLayerConfig:
++    if sliding_window is None and (kvarn_cfg := get_kvarn_config()) is not None:
++        spec = AttentionSpec(
++            block_size=kvarn_cfg.group,
++            num_kv_heads=num_kv_heads,
++            head_size=kvarn_cfg.slot_bytes,
++            dtype=torch.uint8,
++        )
++        return FullAttentionManager.layer_config(spec)
+     spec = AttentionSpec(
+         block_size=vllm_config.cache_config.block_size,
+         num_kv_heads=num_kv_heads,
+@@ -151,6 +167,10 @@ class Inkling2AttentionPassCache(nn.Module, AttentionLayerBase):
+         self.head_dim = head_dim
+         self.sliding_window = sliding_window
+         self.kv_cache = torch.tensor([])
++        kvarn_cfg = get_kvarn_config() if sliding_window is None else None
++        self.kvarn_pool = (
++            KVarNTailPool(kvarn_cfg, num_kv_heads) if kvarn_cfg is not None else None
++        )
+         forward_context = get_current_vllm_config().compilation_config
+         if prefix in forward_context.static_forward_context:
+             raise ValueError(f"Duplicate layer name: {prefix}")
+@@ -301,6 +321,12 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+         if cache_dtype == "float16" and vllm_config.speculative_config is not None:
+             raise ValueError("Inkling2 FP16 KV requires speculative decoding disabled")
+         self.kv_cache = torch.tensor([])
++        self.kvarn_cfg = None if is_local else get_kvarn_config()
++        self.kvarn_pool = (
++            KVarNTailPool(self.kvarn_cfg, self.num_kv_heads)
++            if self.kvarn_cfg is not None
++            else None
++        )
+         self.w8: dict[str, W8Linear] | None = None  # process_weights_after_loading
+         forward_context = vllm_config.compilation_config.static_forward_context
+         if prefix in forward_context:
+@@ -341,6 +367,11 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+         cache = self.pass_caches[pass_idx - 1]
+         return cache.prefix, cache.kv_cache
+ 
++    def _pass_kvarn_pool(self, pass_idx: int) -> KVarNTailPool | None:
++        if pass_idx == 0 or not self.pass_caches:
++            return self.kvarn_pool
++        return self.pass_caches[pass_idx - 1].kvarn_pool
++
+     def _project(
+         self, x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor
+     ) -> list[torch.Tensor]:
+@@ -392,11 +423,14 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+     def _split_kv_cache(
+         self, kv_cache: torch.Tensor
+     ) -> tuple[torch.Tensor, torch.Tensor]:
+-        if self.fp8_kv:
++        if self.fp8_kv and self.kvarn_cfg is None:
+             # Every loop pass owns byte storage containing unit-scale E4M3 KV.
+             # SM8x has no FP8 type in Triton: raw bytes, `ops.e4m3`.
+             kv_cache = kv_cache.view(torch.uint8 if is_sm8x() else torch.float8_e4m3fn)
+-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_dim, dim=-1)
++        split_dim = (
++            self.kvarn_cfg.slot_bytes if self.kvarn_cfg is not None else self.head_dim
++        )
++        key_cache, value_cache = kv_cache.transpose(1, 2).split(split_dim, dim=-1)
+         return (
+             canonicalize_singleton_dim_strides(key_cache),
+             canonicalize_singleton_dim_strides(value_cache),
+@@ -492,6 +526,18 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+             conv_md = conv_metadata(conv_state)
+             assert conv_md is not None
+             key_cache, value_cache = self._split_kv_cache(kv_cache)
++            if self.kvarn_cfg is not None:
++                page = self.kvarn_cfg.group
++                num_stage_blks = max(1, (num_tokens + page - 1) // page)
++                stage_kv = q.new_empty(
++                    (2, num_stage_blks, page, self.num_kv_heads, self.head_dim)
++                )
++                stage_slots = torch.arange(
++                    num_tokens, dtype=torch.int32, device=q.device
++                )
++                pro_k, pro_v, pro_slots = stage_kv[0], stage_kv[1], stage_slots
++            else:
++                pro_k, pro_v, pro_slots = key_cache, value_cache, md.slot_mapping
+             attention_prologue(
+                 q,
+                 r.view(num_tokens, self.num_heads, self.d_rel),
+@@ -511,9 +557,9 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+                 conv_md.seq_idx,
+                 conv_md.slot_mapping,
+                 conv_md.query_start,
+-                key_cache,
+-                value_cache,
+-                md.slot_mapping,
++                pro_k,
++                pro_v,
++                pro_slots,
+                 clipped_q,
+                 rel_logits,
+                 md.query_start_loc,
+@@ -522,6 +568,16 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+                 rel_threshold=self.rel_clip,
+                 norm_eps=self.eps,
+             )
++            if self.kvarn_cfg is not None:
++                kvarn_pool = self._pass_kvarn_pool(pass_idx)
++                assert kvarn_pool is not None
++                kvarn_pool.ingest_and_flush(
++                    pro_k.view(-1, self.num_kv_heads, self.head_dim)[:num_tokens],
++                    pro_v.view(-1, self.num_kv_heads, self.head_dim)[:num_tokens],
++                    md.slot_mapping,
++                    key_cache,
++                    value_cache,
++                )
+         if decode_splits:
+             assert md is not None
+             self._decode_attention(
+@@ -534,6 +590,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+                 output[:num_decode_tokens],
+                 decode_splits,
+                 num_decodes,
++                pass_idx,
+             )
+         if num_decode_tokens < num_tokens:
+             out = q.new_empty(
+@@ -559,6 +616,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+                     num_splits,
+                     use_scheduler,
+                     num_decodes,
++                    pass_idx,
+                 )
+             else:
+                 out.zero_()
+@@ -610,6 +668,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+         output: torch.Tensor,
+         num_splits: int,
+         num_reqs: int,
++        pass_idx: int = 0,
+     ) -> None:
+         key_cache, value_cache = self._split_kv_cache(kv_cache)
+         mixed = num_reqs < md.seq_lens.shape[0]
+@@ -617,6 +676,85 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+         max_query_len = md.max_query_len
+         if mixed:
+             max_query_len = min(self.max_decode_query_len, num_tokens - num_reqs + 1)
++        if self.kvarn_cfg is not None:
++            kvarn_pool = self._pass_kvarn_pool(pass_idx)
++            assert kvarn_pool is not None
++            h = get_hadamard(self.head_dim, q.device, q.dtype)
++            if num_splits == 1:
++                out_rot = q.new_empty(
++                    (num_tokens, self.num_heads, self.head_dim), dtype=torch.float32
++                )
++                lse = q.new_empty(
++                    (self.num_heads, num_tokens), dtype=torch.float32
++                )
++                rel_attention_kvarn(
++                    q,
++                    key_cache,
++                    value_cache,
++                    kvarn_pool,
++                    self.kvarn_cfg,
++                    out_rot,
++                    lse,
++                    rel_logits,
++                    block_table=md.block_table[:num_reqs],
++                    cache_seqlens=md.seq_lens[:num_reqs],
++                    cu_seqlens_q=md.query_start_loc[: num_reqs + 1],
++                    max_query_len=max_query_len,
++                    softmax_scale=self.scaling,
++                    window=0,
++                    num_splits=1,
++                    mode=KVARN_MODE_OUT_LSE,
++                )
++                out_unrot = (out_rot.to(q.dtype) @ h).float()
++                gate_sink(
++                    out_unrot,
++                    gate[:num_tokens],
++                    lse.t(),
++                    sinks[:num_tokens],
++                    output[:num_tokens],
++                )
++            else:
++                o_part = q.new_empty(
++                    (num_splits, num_tokens, self.num_heads, self.head_dim),
++                    dtype=torch.float32,
++                )
++                lse_part = q.new_empty(
++                    (num_splits, num_tokens, self.num_heads), dtype=torch.float32
++                )
++                rel_attention_kvarn(
++                    q,
++                    key_cache,
++                    value_cache,
++                    kvarn_pool,
++                    self.kvarn_cfg,
++                    o_part,
++                    lse_part,
++                    rel_logits,
++                    block_table=md.block_table[:num_reqs],
++                    cache_seqlens=md.seq_lens[:num_reqs],
++                    cu_seqlens_q=md.query_start_loc[: num_reqs + 1],
++                    max_query_len=max_query_len,
++                    softmax_scale=self.scaling,
++                    window=0,
++                    num_splits=num_splits,
++                    mode=KVARN_MODE_PARTIAL,
++                )
++                m = lse_part.max(dim=0, keepdim=True).values
++                w = torch.exp2(lse_part - torch.where(m == float("-inf"), 0.0, m))
++                w_sum = w.sum(dim=0)
++                o_rot = (o_part * w.unsqueeze(-1)).sum(dim=0) / w_sum.clamp_min(1.0).unsqueeze(-1)
++                lse_nat = (m.squeeze(0) + torch.log2(w_sum.clamp_min(1.0))) * 0.6931471805599453
++                lse_nat = torch.where(w_sum > 0, lse_nat, float("-inf"))
++                out_unrot = (o_rot.to(q.dtype) @ h).float()
++                gate_sink(
++                    out_unrot,
++                    gate[:num_tokens],
++                    lse_nat,
++                    sinks[:num_tokens],
++                    output[:num_tokens],
++                )
++            output[num_tokens:].zero_()
++            return
+         rel_decode_attention(
+             q,
+             key_cache,
+@@ -646,6 +784,7 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+         num_splits: int,
+         use_scheduler: bool,
+         num_decodes: int,
++        pass_idx: int = 0,
+     ) -> None:
+         """FA4 for the requests after the first `num_decodes`."""
+         num_decode_tokens = md.num_decode_tokens if num_decodes else 0
+@@ -654,6 +793,32 @@ class Inkling2Attention(nn.Module, AttentionLayerBase):
+         if num_decodes:
+             cu_seqlens_q = cu_seqlens_q - num_decode_tokens
+         key_cache, value_cache = self._split_kv_cache(kv_cache)
++        if self.kvarn_cfg is not None:
++            kvarn_pool = self._pass_kvarn_pool(pass_idx)
++            assert kvarn_pool is not None
++            rel_attention_kvarn(
++                q[:nt],
++                key_cache,
++                value_cache,
++                kvarn_pool,
++                self.kvarn_cfg,
++                out,
++                lse,
++                rel_logits,
++                block_table=md.block_table[num_decodes:],
++                cache_seqlens=md.seq_lens[num_decodes:],
++                cu_seqlens_q=cu_seqlens_q,
++                max_query_len=md.max_query_len,
++                softmax_scale=self.scaling,
++                window=0,
++                num_splits=1,
++                mode=KVARN_MODE_OUT_LSE,
++            )
++            h = get_hadamard(self.head_dim, q.device, q.dtype)
++            out[:nt] = (out[:nt].to(q.dtype) @ h).float()
++            out[nt:].zero_()
++            lse[:, nt:].zero_()
++            return
+         if not use_sm100_kernels():
+             rel_attention(
+                 q[:nt],
+diff --git a/vllm/models/inkling2/nvidia/ops/kvarn_kv.py b/vllm/models/inkling2/nvidia/ops/kvarn_kv.py
+new file mode 100644
+index 000000000..0299c86a0
+--- /dev/null
++++ b/vllm/models/inkling2/nvidia/ops/kvarn_kv.py
+@@ -0,0 +1,687 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""KVarN (Variance-Normalized KV-Cache Quantization) for Inkling2 global attention.
++
++Adapts `huawei-csl/KVarN` (Hadamard rotation + log-domain Sinkhorn variance
++normalization + asymmetric RTN) to Inkling2's `LBNHC` paged KV cache (`PAGE=128`,
++`head_dim=128`, GQA `24:8`, `page_size=131072 B` matching `sconv`) and
++relative-bias attention (`d_rel=16`, gate, sink).
++
++Layouts per `(block, kv_head)` with `GROUP=128`, `D=128`, `SLOT_BYTES=64`
++(128 B/token total = exact 2.0x compression vs fp8):
++  - `key_cache`:   `[num_blocks, 128, num_kv_heads, 64]` uint8
++      slot g [0..64):  q_K[g, 0..128) packed 4-bit (2 dims/byte)
++  - `value_cache`: `[num_blocks, 128, num_kv_heads, 64]` uint8
++      k4v3 (default):
++        slot g [0..32):  q_V_lo[g, 0..128) (2-bit, 4 dims/byte)
++        slot g [32..48): q_V_hi[g, 0..128) (1-bit, 8 dims/byte)
++        slot g [48..50): s_row_V'[g] (fp16)
++        slot g [50..52): zp_V'[g] (fp16)
++        slot g [52..54): s_row_K[g] (fp16)
++        slot g [54..56): s_col_V[g] (fp16)
++        slot g [56..58): s_col_K'[g] (fp16)
++        slot g [58..60): zp_K'[g] (fp16)
++      k4v2: V_BITS=2, skips q_V_hi
++"""
++
++from __future__ import annotations
++
++import functools
++import math
++import os
++from dataclasses import dataclass
++
++import torch
++
++from vllm.triton_utils import tl, triton
++
++_CLIP_STD_MIN = 1e-3
++_CLIP_STD_MAX = 1e3
++_LOG_S_MIN = -0.3
++_LOG_S_MAX = 10.0
++
++MODE_OUT_LSE = 0
++MODE_GATED = 1
++MODE_PARTIAL = 2
++_SHEAR_TILE = tl.constexpr(128)
++
++
++@dataclass(frozen=True)
++class KVarNKVConfig:
++    mode: str  # "k4v3" or "k4v2"
++    key_bits: int = 4
++    value_bits: int = 3
++    group: int = 128
++    head_dim: int = 128
++    sinkhorn_iters: int = 8
++
++    @property
++    def slot_bytes(self) -> int:
++        # 2 * 128 * 8 * 64 = 131072 B/page, exact match with Inkling2 sconv pages.
++        return 64
++
++
++def get_kvarn_config() -> KVarNKVConfig | None:
++    raw = os.environ.get("HYPERINKLING_KVARN", "").strip().lower()
++    if not raw or raw in ("0", "false", "off", "no"):
++        return None
++    if raw in ("1", "true", "on", "k4v3", "kvarn_k4v3"):
++        return KVarNKVConfig(mode="k4v3", key_bits=4, value_bits=3)
++    if raw in ("k4v2", "kvarn_k4v2"):
++        return KVarNKVConfig(mode="k4v2", key_bits=4, value_bits=2)
++    raise ValueError(f"Unsupported HYPERINKLING_KVARN mode: {raw}")
++
++
++@functools.cache
++def _hadamard_cached(d: int, device_str: str, dtype: torch.dtype) -> torch.Tensor:
++    h = torch.ones(1, 1)
++    while h.shape[0] < d:
++        h = torch.cat([torch.cat([h, h], 1), torch.cat([h, -h], 1)], 0)
++    return (h / math.sqrt(d)).to(device=torch.device(device_str), dtype=dtype).contiguous()
++
++
++def get_hadamard(d: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
++    return _hadamard_cached(d, str(device), dtype)
++
++
++@triton.jit
++def _sinkhorn_log_kernel(
++    Tile_ptr,
++    Balanced_ptr,
++    SCol_ptr,
++    SRow_ptr,
++    stride_tn,
++    stride_tr,
++    stride_bn,
++    stride_br,
++    stride_sc_n,
++    stride_sr_n,
++    R: tl.constexpr,
++    C: tl.constexpr,
++    ITERATIONS: tl.constexpr,
++    CLIP_STD_MIN: tl.constexpr,
++    CLIP_STD_MAX: tl.constexpr,
++    LOG_S_MIN: tl.constexpr,
++    LOG_S_MAX: tl.constexpr,
++):
++    pid = tl.program_id(0)
++    r_offs = tl.arange(0, R)
++    c_offs = tl.arange(0, C)
++    tile = tl.load(
++        Tile_ptr + pid * stride_tn + r_offs[:, None] * stride_tr + c_offs[None, :]
++    ).to(tl.float32)
++
++    log_s_col = tl.zeros([C], dtype=tl.float32)
++    log_s_row = tl.zeros([R], dtype=tl.float32)
++    cur = tile
++
++    col_mean0 = tl.sum(cur, axis=0) / R
++    col_var0 = tl.sum(cur * cur, axis=0) / R - col_mean0 * col_mean0
++    col_std0 = tl.sqrt(tl.maximum(col_var0 * R / (R - 1), 0.0))
++    row_mean0 = tl.sum(cur, axis=1) / C
++    row_var0 = tl.sum(cur * cur, axis=1) / C - row_mean0 * row_mean0
++    row_std0 = tl.sqrt(tl.maximum(row_var0 * C / (C - 1), 0.0))
++    imb_best = (
++        tl.max(col_std0) / tl.maximum(tl.min(col_std0), 1e-8)
++        + tl.max(row_std0) / tl.maximum(tl.min(row_std0), 1e-8)
++    )
++    sc_best = tl.exp(log_s_col)
++    sr_best = tl.exp(log_s_row)
++
++    for _ in tl.static_range(ITERATIONS):
++        col_mean = tl.sum(cur, axis=0) / R
++        col_var = tl.sum(cur * cur, axis=0) / R - col_mean * col_mean
++        col_std = tl.sqrt(tl.maximum(col_var * R / (R - 1), 0.0))
++        col_std_c = tl.maximum(tl.minimum(col_std, CLIP_STD_MAX), CLIP_STD_MIN)
++        log_s_col = tl.maximum(tl.minimum(log_s_col + tl.log(col_std_c), LOG_S_MAX), LOG_S_MIN)
++        cur = tile / tl.exp(log_s_col)[None, :] / tl.exp(log_s_row)[:, None]
++
++        row_mean = tl.sum(cur, axis=1) / C
++        row_var = tl.sum(cur * cur, axis=1) / C - row_mean * row_mean
++        row_std = tl.sqrt(tl.maximum(row_var * C / (C - 1), 0.0))
++        row_std_c = tl.maximum(tl.minimum(row_std, CLIP_STD_MAX), CLIP_STD_MIN)
++        log_s_row = tl.maximum(tl.minimum(log_s_row + tl.log(row_std_c), LOG_S_MAX), LOG_S_MIN)
++        s_col_lin = tl.exp(log_s_col)
++        s_row_lin = tl.exp(log_s_row)
++        cur = tile / s_col_lin[None, :] / s_row_lin[:, None]
++
++        col_mean_n = tl.sum(cur, axis=0) / R
++        col_var_n = tl.sum(cur * cur, axis=0) / R - col_mean_n * col_mean_n
++        col_std_n = tl.sqrt(tl.maximum(col_var_n * R / (R - 1), 0.0))
++        row_mean_n = tl.sum(cur, axis=1) / C
++        row_var_n = tl.sum(cur * cur, axis=1) / C - row_mean_n * row_mean_n
++        row_std_n = tl.sqrt(tl.maximum(row_var_n * C / (C - 1), 0.0))
++        imb = (
++            tl.max(col_std_n) / tl.maximum(tl.min(col_std_n), 1e-8)
++            + tl.max(row_std_n) / tl.maximum(tl.min(row_std_n), 1e-8)
++        )
++        better = imb <= imb_best
++        sc_best = tl.where(better, s_col_lin, sc_best)
++        sr_best = tl.where(better, s_row_lin, sr_best)
++        imb_best = tl.where(better, imb, imb_best)
++
++    balanced = tile / sc_best[None, :] / sr_best[:, None]
++    tl.store(
++        Balanced_ptr + pid * stride_bn + r_offs[:, None] * stride_br + c_offs[None, :],
++        balanced,
++    )
++    tl.store(SCol_ptr + pid * stride_sc_n + c_offs, sc_best)
++    tl.store(SRow_ptr + pid * stride_sr_n + r_offs, sr_best)
++
++
++def _kvarn_sinkhorn(tiles: torch.Tensor, iterations: int = 8):
++    n, r, c = tiles.shape
++    tiles = tiles.contiguous().to(torch.float32)
++    dev = tiles.device
++    balanced = torch.empty((n, r, c), dtype=torch.float32, device=dev)
++    s_col = torch.empty((n, c), dtype=torch.float32, device=dev)
++    s_row = torch.empty((n, r), dtype=torch.float32, device=dev)
++    _sinkhorn_log_kernel[(n,)](
++        tiles,
++        balanced,
++        s_col,
++        s_row,
++        tiles.stride(0),
++        tiles.stride(1),
++        balanced.stride(0),
++        balanced.stride(1),
++        s_col.stride(0),
++        s_row.stride(0),
++        R=r,
++        C=c,
++        ITERATIONS=iterations,
++        CLIP_STD_MIN=_CLIP_STD_MIN,
++        CLIP_STD_MAX=_CLIP_STD_MAX,
++        LOG_S_MIN=_LOG_S_MIN,
++        LOG_S_MAX=_LOG_S_MAX,
++        num_warps=8,
++        num_stages=2,
++    )
++    return balanced, s_col, s_row
++
++
++def quantize_and_store_blocks(
++    k_rot: torch.Tensor,
++    v_rot: torch.Tensor,
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    block_ids: torch.Tensor,
++    cfg: KVarNKVConfig,
++) -> None:
++    """Quantize `[M, 128, Hk, 128]` rotated K/V blocks into `key_cache` / `value_cache`."""
++    m, g, hk, d = k_rot.shape
++    if m == 0:
++        return
++    assert g == cfg.group and d == cfg.head_dim
++    n = m * hk
++    k_tiles = k_rot.permute(0, 2, 3, 1).reshape(n, d, g)
++    v_tiles = v_rot.permute(0, 2, 1, 3).reshape(n, g, d)
++
++    # D == G == 128: run Sinkhorn on K and V in one fused launch.
++    kv_bal, kv_sc, kv_sr = _kvarn_sinkhorn(
++        torch.cat([k_tiles, v_tiles], dim=0), iterations=cfg.sinkhorn_iters
++    )
++    k_bal, v_bal = kv_bal[:n], kv_bal[n:]
++    k_sc, v_sc = kv_sc[:n], kv_sc[n:]
++    k_sr, v_sr = kv_sr[:n], kv_sr[n:]
++
++    qmax_k = (1 << cfg.key_bits) - 1
++    k_lo = k_bal.amin(dim=2, keepdim=True)
++    k_hi = k_bal.amax(dim=2, keepdim=True)
++    k_rtn_s = ((k_hi - k_lo) / qmax_k).clamp_min(1e-10)
++    q_k = torch.clamp(torch.round((k_bal - k_lo) / k_rtn_s), 0, qmax_k).to(torch.uint8)
++    s_col_k = (k_rtn_s.squeeze(2) * k_sr).to(torch.float16).view(torch.uint8).reshape(m, hk, d, 2)
++    zp_k = (k_lo.squeeze(2) * k_sr).to(torch.float16).view(torch.uint8).reshape(m, hk, d, 2)
++    s_row_k = k_sc.to(torch.float16).view(torch.uint8).reshape(m, hk, g, 2)
++
++    q_k_gd = q_k.permute(0, 2, 1).reshape(m, hk, g, d // 2, 2)
++    k_packed = (q_k_gd[..., 0] | (q_k_gd[..., 1] << 4)).permute(0, 2, 1, 3)
++
++    qmax_v = (1 << cfg.value_bits) - 1
++    v_lo = v_bal.amin(dim=2, keepdim=True)
++    v_hi = v_bal.amax(dim=2, keepdim=True)
++    v_rtn_s = ((v_hi - v_lo) / qmax_v).clamp_min(1e-10)
++    q_v = torch.clamp(torch.round((v_bal - v_lo) / v_rtn_s), 0, qmax_v).to(torch.uint8)
++    s_row_v = (v_rtn_s.squeeze(2) * v_sr).to(torch.float16).view(torch.uint8).reshape(m, hk, g, 2)
++    zp_v = (v_lo.squeeze(2) * v_sr).to(torch.float16).view(torch.uint8).reshape(m, hk, g, 2)
++    s_col_v = v_sc.to(torch.float16).view(torch.uint8).reshape(m, hk, d, 2)
++
++    v_blk = torch.empty((m, g, hk, cfg.slot_bytes), dtype=torch.uint8, device=k_rot.device)
++    q_v_mg = q_v.reshape(m, hk, g, d).permute(0, 2, 1, 3)
++    lo2 = (q_v_mg & 3).reshape(m, g, hk, d // 4, 4)
++    v_blk[..., 0:32] = lo2[..., 0] | (lo2[..., 1] << 2) | (lo2[..., 2] << 4) | (lo2[..., 3] << 6)
++    if cfg.value_bits == 3:
++        hi1 = ((q_v_mg >> 2) & 1).reshape(m, g, hk, d // 8, 8)
++        v_blk[..., 32:48] = (
++            hi1[..., 0]
++            | (hi1[..., 1] << 1)
++            | (hi1[..., 2] << 2)
++            | (hi1[..., 3] << 3)
++            | (hi1[..., 4] << 4)
++            | (hi1[..., 5] << 5)
++            | (hi1[..., 6] << 6)
++            | (hi1[..., 7] << 7)
++        )
++
++    v_blk[..., 48:50] = s_row_v.permute(0, 2, 1, 3)
++    v_blk[..., 50:52] = zp_v.permute(0, 2, 1, 3)
++    v_blk[..., 52:54] = s_row_k.permute(0, 2, 1, 3)
++    v_blk[..., 54:56] = s_col_v.permute(0, 2, 1, 3)
++    v_blk[..., 56:58] = s_col_k.permute(0, 2, 1, 3)
++    v_blk[..., 58:60] = zp_k.permute(0, 2, 1, 3)
++
++    key_cache.index_copy_(0, block_ids, k_packed)
++    value_cache.index_copy_(0, block_ids, v_blk)
++
++
++class KVarNTailPool:
++    """Per-layer fp16 tail pool for partial (<128-token) blocks in rotated space."""
++
++    def __init__(self, cfg: KVarNKVConfig, num_kv_heads: int, max_tail_blocks: int = 32):
++        self.cfg = cfg
++        self.num_kv_heads = num_kv_heads
++        self.max_tail_blocks = max_tail_blocks
++        self.k_pool: torch.Tensor | None = None
++        self.v_pool: torch.Tensor | None = None
++        self.block_to_tail: torch.Tensor | None = None
++        self._bid_to_slot: dict[int, int] = {}
++        self._free_slots: list[int] = list(range(max_tail_blocks - 1, -1, -1))
++
++    def _ensure_init(self, num_blocks: int, device: torch.device) -> None:
++        if self.k_pool is None:
++            g, d, hk = self.cfg.group, self.cfg.head_dim, self.num_kv_heads
++            self.k_pool = torch.zeros(
++                (self.max_tail_blocks, g, hk, d), dtype=torch.float16, device=device
++            )
++            self.v_pool = torch.zeros(
++                (self.max_tail_blocks, g, hk, d), dtype=torch.float16, device=device
++            )
++        if self.block_to_tail is None or self.block_to_tail.shape[0] < num_blocks:
++            old = self.block_to_tail
++            new = torch.full((num_blocks,), -1, dtype=torch.int32, device=device)
++            if old is not None:
++                new[: old.shape[0]].copy_(old)
++            self.block_to_tail = new
++
++    def _alloc_slot(self, bid: int) -> int:
++        if bid in self._bid_to_slot:
++            return self._bid_to_slot[bid]
++        if not self._free_slots:
++            assert self.k_pool is not None and self.v_pool is not None
++            old_n = self.max_tail_blocks
++            new_n = old_n * 2
++            g, d, hk = self.cfg.group, self.cfg.head_dim, self.num_kv_heads
++            k_new = torch.zeros((new_n, g, hk, d), dtype=torch.float16, device=self.k_pool.device)
++            v_new = torch.zeros((new_n, g, hk, d), dtype=torch.float16, device=self.v_pool.device)
++            k_new[:old_n].copy_(self.k_pool)
++            v_new[:old_n].copy_(self.v_pool)
++            self.k_pool, self.v_pool = k_new, v_new
++            self._free_slots.extend(range(new_n - 1, old_n - 1, -1))
++            self.max_tail_blocks = new_n
++        slot = self._free_slots.pop()
++        self._bid_to_slot[bid] = slot
++        assert self.block_to_tail is not None
++        self.block_to_tail[bid] = slot
++        return slot
++
++    def _free_bid(self, bid: int) -> None:
++        slot = self._bid_to_slot.pop(bid, None)
++        if slot is not None:
++            self._free_slots.append(slot)
++            assert self.block_to_tail is not None
++            self.block_to_tail[bid] = -1
++
++    def ingest_and_flush(
++        self,
++        k_stage: torch.Tensor,
++        v_stage: torch.Tensor,
++        slot_mapping: torch.Tensor,
++        key_cache: torch.Tensor,
++        value_cache: torch.Tensor,
++    ) -> None:
++        """Rotate `k_stage, v_stage` `[T, Hk, D]`, store into tail pool, and quantize any completed 128-token blocks."""
++        num_blocks = key_cache.shape[0]
++        dev = key_cache.device
++        self._ensure_init(num_blocks, dev)
++        assert self.k_pool is not None and self.v_pool is not None
++
++        t_count = slot_mapping.shape[0]
++        if t_count == 0:
++            return
++        h = get_hadamard(self.cfg.head_dim, dev, torch.float16)
++        k_rot = k_stage[:t_count].to(torch.float16) @ h
++        v_rot = v_stage[:t_count].to(torch.float16) @ h
++
++        slots_cpu = slot_mapping.tolist()
++        g = self.cfg.group
++
++        if t_count == 1:
++            s = slots_cpu[0]
++            if s < 0:
++                return
++            bid, off = divmod(s, g)
++            ts = self._alloc_slot(bid)
++            self.k_pool[ts, off].copy_(k_rot[0])
++            self.v_pool[ts, off].copy_(v_rot[0])
++            if off == g - 1:
++                bid_t = torch.tensor([bid], dtype=torch.long, device=dev)
++                quantize_and_store_blocks(
++                    self.k_pool[ts : ts + 1],
++                    self.v_pool[ts : ts + 1],
++                    key_cache,
++                    value_cache,
++                    bid_t,
++                    self.cfg,
++                )
++                self._free_bid(bid)
++            return
++
++        flush_bids: list[int] = []
++        flush_k: list[torch.Tensor] = []
++        flush_v: list[torch.Tensor] = []
++
++        idx = 0
++        while idx < t_count:
++            s = slots_cpu[idx]
++            if s < 0:
++                idx += 1
++                continue
++            bid, off = divmod(s, g)
++            run_end = idx + 1
++            while (
++                run_end < t_count
++                and slots_cpu[run_end] == slots_cpu[run_end - 1] + 1
++                and (slots_cpu[run_end] // g) == bid
++            ):
++                run_end += 1
++            run_len = run_end - idx
++            if off == 0 and run_len == g:
++                self._free_bid(bid)
++                flush_bids.append(bid)
++                flush_k.append(k_rot[idx:run_end])
++                flush_v.append(v_rot[idx:run_end])
++            else:
++                ts = self._alloc_slot(bid)
++                self.k_pool[ts, off : off + run_len].copy_(k_rot[idx:run_end])
++                self.v_pool[ts, off : off + run_len].copy_(v_rot[idx:run_end])
++                if off + run_len == g:
++                    flush_bids.append(bid)
++                    flush_k.append(self.k_pool[ts].clone())
++                    flush_v.append(self.v_pool[ts].clone())
++                    self._free_bid(bid)
++            idx = run_end
++
++        if flush_bids:
++            quantize_and_store_blocks(
++                torch.stack(flush_k, dim=0),
++                torch.stack(flush_v, dim=0),
++                key_cache,
++                value_cache,
++                torch.tensor(flush_bids, dtype=torch.long, device=dev),
++                self.cfg,
++            )
++
++
++@triton.jit
++def _rel_attention_kvarn_kernel(
++    Q_rot,
++    K_cache,
++    V_cache,
++    Tail_K_pool,
++    Tail_V_pool,
++    BlockToTail,
++    Rel,
++    BlockTable,
++    SeqLens,
++    CuSeqlensQ,
++    Out,
++    Lse,
++    softmax_scale,
++    num_tokens,
++    num_splits,
++    stride_q_t,
++    stride_q_h,
++    stride_kv_blk,
++    stride_kv_slot,
++    stride_kv_h,
++    stride_tp_blk,
++    stride_tp_slot,
++    stride_tp_h,
++    stride_rel_t,
++    stride_bt,
++    stride_out_t,
++    stride_out_h,
++    stride_lse_h,
++    stride_lse_t,
++    H: tl.constexpr,
++    G: tl.constexpr,
++    D: tl.constexpr,
++    E: tl.constexpr,
++    PAGE: tl.constexpr,
++    BLOCK_N: tl.constexpr,
++    WINDOW: tl.constexpr,
++    MODE: tl.constexpr,
++    BLOCK_M: tl.constexpr,
++    V_BITS: tl.constexpr,
++):
++    TOKENS: tl.constexpr = BLOCK_M // G
++    E_PAD: tl.constexpr = E + 256
++    LOG2E: tl.constexpr = 1.4426950408889634
++    m_tile = tl.program_id(0)
++    kv_head = tl.program_id(1) // num_splits
++    split = tl.program_id(1) % num_splits
++    req = tl.program_id(2)
++    q_start = tl.load(CuSeqlensQ + req)
++    q_len = tl.load(CuSeqlensQ + req + 1) - q_start
++    first_tok = m_tile * TOKENS
++    if first_tok >= q_len:
++        return
++    seqlen_k = tl.load(SeqLens + req)
++    past = seqlen_k - q_len
++
++    rows = tl.arange(0, BLOCK_M)
++    tok = first_tok + rows // G
++    row_valid = (rows < TOKENS * G) & (tok < q_len)
++    head = kv_head * G + rows % G
++    token = (q_start + tok).to(tl.int64)
++    pos = past + tok
++    pos_lo = past + first_tok
++    pos_hi = past + tl.minimum(first_tok + TOKENS, q_len) - 1
++
++    n_lo = 0
++    if WINDOW > 0:
++        n_lo = tl.maximum(pos_lo - (WINDOW - 1), 0) // BLOCK_N
++    n_hi = (tl.minimum(pos_hi + 1, seqlen_k) + BLOCK_N - 1) // BLOCK_N
++    num_iters = tl.maximum(n_hi - n_lo - split + num_splits - 1, 0) // num_splits
++
++    offs_d = tl.arange(0, D)
++    offs_n = tl.arange(0, BLOCK_N)
++    offs_half = tl.arange(0, D // 2)
++    q = tl.load(
++        Q_rot + token[:, None] * stride_q_t + head[:, None] * stride_q_h + offs_d[None, :],
++        mask=row_valid[:, None],
++        other=0.0,
++    ).to(tl.float16)
++
++    tile_end = tl.minimum((tok // _SHEAR_TILE + 1) * _SHEAR_TILE, q_len)
++    rel_base = (past + tile_end + 127) // 128 * 128 - E_PAD
++    rel_row = Rel + token * stride_rel_t + head * E_PAD - rel_base
++    qk_scale = softmax_scale * LOG2E
++
++    m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
++    l_i = tl.zeros([BLOCK_M], tl.float32)
++    acc = tl.zeros([BLOCK_M, D], tl.float32)
++    block_table = BlockTable + req.to(tl.int64) * stride_bt
++    kv_off = kv_head * stride_kv_h
++    tp_off = kv_head * stride_tp_h
++
++    for i in range(num_iters):
++        n = n_lo + split + i * num_splits
++        keys = n * BLOCK_N + offs_n
++        key_valid = keys < seqlen_k
++        page = tl.load(block_table + keys // PAGE, mask=key_valid, other=0)
++        # All BLOCK_N=64 keys belong to the same PAGE=128 block.
++        page0 = tl.load(block_table + (n * BLOCK_N) // PAGE)
++        pool_slot = tl.load(BlockToTail + page0)
++        slots = keys % PAGE
++
++        if pool_slot >= 0:
++            tp_ptrs = (
++                pool_slot.to(tl.int64) * stride_tp_blk
++                + slots[:, None] * stride_tp_slot
++                + tp_off
++                + offs_d[None, :]
++            )
++            k_gd = tl.load(Tail_K_pool + tp_ptrs, mask=key_valid[:, None], other=0.0).to(tl.float16)
++            v_gd = tl.load(Tail_V_pool + tp_ptrs, mask=key_valid[:, None], other=0.0).to(tl.float16)
++        else:
++            p64 = page0.to(tl.int64)
++            k_base = p64 * stride_kv_blk + slots[:, None] * stride_kv_slot + kv_off
++            v_base = p64 * stride_kv_blk + slots[:, None] * stride_kv_slot + kv_off
++
++            kb = tl.load(K_cache + k_base + offs_half[None, :], mask=key_valid[:, None], other=0).to(tl.int32)
++            q_k = tl.interleave((kb & 0xF).to(tl.float32), ((kb >> 4) & 0xF).to(tl.float32))
++
++            # Per-channel scales [D=128] stored 1 fp16/slot across all 128 slots of the page
++            v_all_slots = p64 * stride_kv_blk + offs_d * stride_kv_slot + kv_off
++            s_col_v = tl.load((V_cache + v_all_slots + 54).to(tl.pointer_type(tl.float16))).to(tl.float32)
++            s_col_k = tl.load((V_cache + v_all_slots + 56).to(tl.pointer_type(tl.float16))).to(tl.float32)
++            zp_k = tl.load((V_cache + v_all_slots + 58).to(tl.pointer_type(tl.float16))).to(tl.float32)
++
++            v_sub_slots = p64 * stride_kv_blk + slots * stride_kv_slot + kv_off
++            s_row_v = tl.load((V_cache + v_sub_slots + 48).to(tl.pointer_type(tl.float16)), mask=key_valid, other=0.0).to(tl.float32)
++            zp_v = tl.load((V_cache + v_sub_slots + 50).to(tl.pointer_type(tl.float16)), mask=key_valid, other=0.0).to(tl.float32)
++            s_row_k = tl.load((V_cache + v_sub_slots + 52).to(tl.pointer_type(tl.float16)), mask=key_valid, other=0.0).to(tl.float32)
++
++            k_gd = ((q_k * s_col_k[None, :] + zp_k[None, :]) * s_row_k[:, None]).to(tl.float16)
++
++            v_lo_b = tl.load(V_cache + v_base + (offs_d // 4)[None, :], mask=key_valid[:, None], other=0).to(tl.int32)
++            if V_BITS == 3:
++                v_hi_b = tl.load(V_cache + v_base + 32 + (offs_d // 8)[None, :], mask=key_valid[:, None], other=0).to(tl.int32)
++                q_v = (
++                    ((v_lo_b >> ((offs_d % 4) * 2)[None, :]) & 3)
++                    | (((v_hi_b >> (offs_d % 8)[None, :]) & 1) << 2)
++                ).to(tl.float32)
++            else:
++                q_v = ((v_lo_b >> ((offs_d % 4) * 2)[None, :]) & 3).to(tl.float32)
++
++            v_gd = ((q_v * s_row_v[:, None] + zp_v[:, None]) * s_col_v[None, :]).to(tl.float16)
++
++        s = tl.dot(q, k_gd.T) * qk_scale
++        dist = pos[:, None] - keys[None, :]
++        visible = (dist >= 0) & key_valid[None, :]
++        if WINDOW > 0:
++            visible &= dist < WINDOW
++        in_extent = visible & (dist < E) & row_valid[:, None]
++        bias = tl.load(rel_row[:, None] + keys[None, :], mask=in_extent, other=0.0)
++        s += bias.to(tl.float32) * LOG2E
++        s = tl.where(visible, s, float("-inf"))
++
++        m_new = tl.maximum(m_i, tl.max(s, 1))
++        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
++        alpha = tl.exp2(m_i - m_safe)
++        p = tl.exp2(s - m_safe[:, None])
++        l_i = l_i * alpha + tl.sum(p, 1)
++        acc = acc * alpha[:, None] + tl.dot(p.to(tl.float16), v_gd)
++        m_i = m_new
++
++    empty = l_i == 0.0
++    o = acc / tl.where(empty, 1.0, l_i)[:, None]
++    lse2 = tl.where(empty, float("-inf"), m_i + tl.log2(tl.where(empty, 1.0, l_i)))
++    if MODE == 0:
++        tl.store(
++            Out + token[:, None] * stride_out_t + head[:, None] * stride_out_h + offs_d[None, :],
++            o,
++            mask=row_valid[:, None],
++        )
++        tl.store(
++            Lse + head * stride_lse_h + token * stride_lse_t,
++            lse2 * 0.6931471805599453,
++            mask=row_valid,
++        )
++    else:
++        part = (split * num_tokens + token) * H + head
++        tl.store(Lse + part, lse2, mask=row_valid)
++        tl.store(Out + part[:, None] * D + offs_d[None, :], o, mask=row_valid[:, None])
++
++
++def rel_attention_kvarn(
++    q: torch.Tensor,
++    key_cache: torch.Tensor,
++    value_cache: torch.Tensor,
++    tail_pool: KVarNTailPool,
++    cfg: KVarNKVConfig,
++    out: torch.Tensor,
++    lse: torch.Tensor,
++    rel_logits: torch.Tensor,
++    *,
++    block_table: torch.Tensor,
++    cache_seqlens: torch.Tensor,
++    cu_seqlens_q: torch.Tensor,
++    max_query_len: int,
++    softmax_scale: float,
++    window: int,
++    num_splits: int,
++    mode: int,
++) -> None:
++    num_tokens, num_heads, head_dim = q.shape
++    page, num_kv_heads = key_cache.shape[1:3]
++    assert page == cfg.group and head_dim == cfg.head_dim
++    assert tail_pool.k_pool is not None and tail_pool.v_pool is not None
++    assert tail_pool.block_to_tail is not None
++    group = num_heads // num_kv_heads
++    rows = max_query_len * group
++    block_m = 16 if rows <= 16 else 32 if rows <= 32 else 64 if rows <= 64 else 128
++    tokens_per_tile = block_m // group
++    num_reqs = cache_seqlens.shape[0]
++    grid = (
++        triton.cdiv(max_query_len, tokens_per_tile),
++        num_kv_heads * num_splits,
++        num_reqs,
++    )
++    h = get_hadamard(head_dim, q.device, q.dtype)
++    q_rot = q @ h
++    if mode == MODE_OUT_LSE:
++        out_strides = (out.stride(0), out.stride(1), lse.stride(0), lse.stride(1))
++    else:
++        out_strides = (0, 0, 0, 0)
++    _rel_attention_kvarn_kernel[grid](
++        q_rot,
++        key_cache,
++        value_cache,
++        tail_pool.k_pool,
++        tail_pool.v_pool,
++        tail_pool.block_to_tail,
++        rel_logits,
++        block_table,
++        cache_seqlens,
++        cu_seqlens_q,
++        out,
++        lse,
++        softmax_scale,
++        num_tokens,
++        num_splits,
++        q_rot.stride(0),
++        q_rot.stride(1),
++        key_cache.stride(0),
++        key_cache.stride(1),
++        key_cache.stride(2),
++        tail_pool.k_pool.stride(0),
++        tail_pool.k_pool.stride(1),
++        tail_pool.k_pool.stride(2),
++        rel_logits.stride(0),
++        block_table.stride(0),
++        *out_strides,
++        H=num_heads,
++        G=group,
++        D=head_dim,
++        E=rel_logits.shape[2] - 256,
++        PAGE=page,
++        BLOCK_N=64,
++        WINDOW=window,
++        MODE=mode,
++        BLOCK_M=block_m,
++        V_BITS=cfg.value_bits,
++        num_warps=8 if block_m >= 128 else 4,
++        num_stages=2,
++    )

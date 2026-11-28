@@ -40,13 +40,54 @@ Place the `.gguf` file alongside `config.json` (with `quantization_config` remov
 
 Measured memory on an RTX 4090 (24 GB VRAM) with `IQ3_S.gguf`:
 - **Model weights:** `10.65 GiB` (vs `14.86 GiB` for `W4A16-g128-gptq`)
-- **KV cache (`fp8`, `gpu_memory_utilization=0.95`, `HYPERINKLING_KV_KEEP_FREE_GIB=2`, `max_num_batched_tokens=2048`):** `9.39–9.48 GiB` (**~574K–584K tokens** in GPU VRAM)
+- **`fp8` KV cache (`256 B/token`):** `9.39–9.48 GiB` (**~574K–584K tokens** in GPU VRAM)
+- **`HYPERINKLING_KVARN=k4v3` (`128 B/token`, 2.0× compression):** `8.75 GiB` (**`1,052,452` tokens** in GPU VRAM — full **1M** native context!)
 
 ---
 
-## 3. Configuration Guides
+## 3. KVarN KV-Cache Quantization (`patches/vllm-hyperinkling-kvarn.patch`)
 
-### A. Maximum Single-Agent Context (~584K tokens)
+- **`vllm/models/inkling2/nvidia/ops/kvarn_kv.py`**: Adapts `huawei-csl/KVarN` to Inkling-2's 8 global attention caches (`GROUP=128`, `D=128`, `SLOT_BYTES=64`, `131,072 B/page` matching `sconv` pages with zero padding).
+  - **Keys (4-bit):** Sylvester Hadamard rotation + 8-iter log-domain Sinkhorn + per-channel asymmetric RTN.
+  - **Values (`k4v3` 3-bit / `k4v2` 2-bit):** Hadamard + Sinkhorn + per-token asymmetric RTN (`k4v3` uses `2+1` split-plane packing for power-of-2 Triton bit shifts).
+  - **Tail pool:** Partial `<128`-token blocks stay in rotated `fp16` until a 128-token block completes.
+  - **Fused relative-bias attention:** `_rel_attention_kvarn_kernel` fuses KVarN dequantization with Inkling-2's `d_rel=16` relative-position bias and `gate_sink`.
+- **A/B Quality (`Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`, `fp8` vs `k4v3` vs `k4v2`):**
+  - `k4v3` matched `fp8` on 2K-token early/mid needle retrieval (exact match + EOS), `$51` math reasoning, and produced identical 256-token Rust `binary_search` code.
+  - `k4v2` retrieved needles accurately but occasionally missed EOS stopping on early blocks; **`k4v3` is the default**.
+
+---
+
+## 4. Configuration Guides
+
+### A. Full 1M Single-Agent or 2× 524K Concurrent Subagents (`KVarN k4v3`, Default)
+With `HYPERINKLING_KVARN=k4v3` and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, `1,052,452` tokens fit directly in 24 GB VRAM (`start-gguf.sh` defaults):
+
+```bash
+export PYTHONPATH=/path/to/hyperinkling-gguf/vllm
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export HYPERINKLING_KVARN=k4v3
+export HYPERINKLING_KV_KEEP_FREE_GIB=2.5
+export HYPERINKLING_EMBED_W8=1
+export HYPERINKLING_EMBED_UVA=1
+
+vllm serve /home/mtanski/models/inkling-2-mini-gguf \
+  --served-model-name inkling-2-mini local \
+  --host 127.0.0.1 --port 8080 \
+  --max-model-len 1048576 \
+  --max-num-seqs 2 \
+  --max-num-batched-tokens 2048 \
+  --gpu-memory-utilization 0.95 \
+  --kv-cache-dtype fp8 \
+  --enable-prefix-caching \
+  -cc.cudagraph_mode=PIECEWISE \
+  --reasoning-parser inkling \
+  --enable-auto-tool-choice \
+  --tool-call-parser inkling \
+  --limit-mm-per-prompt '{"image": 0}'
+```
+
+### B. `fp8` KV Baseline (~574K–584K tokens, no KVarN)
 Use `--max-model-len -1` (auto-fit) or `524288` (`0.5M`), `fp8` KV cache, `max_num_batched_tokens=2048`, and `HYPERINKLING_KV_KEEP_FREE_GIB=2`:
 
 ```bash

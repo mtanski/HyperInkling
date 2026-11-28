@@ -1,10 +1,10 @@
-# HyperInkling (RTX 4090 / GGUF Fork)
+# HyperInkling (RTX 4090 / GGUF + KVarN Fork)
 
-> **Fork highlights — tuned for RTX 4090 (`sm_89`, 24 GB VRAM) + GGUF:**
-> - **Native mixed-precision GGUF support** (`patches/vllm-hyperinkling-gguf.patch`): 13 GGML codecs (`Q8_0`, `Q2_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_NL/XS`) with fused CUDA decode GEMV (`gguf_gemv_bf16`) + grouped MoE BMM (`gguf_moe_bmm_bf16`), cuBLAS prefill, and full Breakable CUDA Graph capture/replay.
-> - **~574K–584K context in 24 GB VRAM:** `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf` loads in **10.65 GiB** (vs `14.86 GiB` for W4A16 GPTQ), leaving **9.39–9.48 GiB** for `fp8` KV cache.
-> - **Multi-agent & 0.5M configs:** Run a single agent at **584K**, **0.5M (`524,288`)** with `/dev/shm` KV offloading + prefix caching for overlapping subagents (`start-gguf.sh`), or **2× 256K / 4× 128K** concurrent subagents directly in VRAM.
-> - See **[docs/GGUF.md](docs/GGUF.md)** for architecture notes and tuning guides.
+> **Fork highlights — tuned for RTX 4090 (`sm_89`, 24 GB VRAM) + GGUF + KVarN:**
+> - **Native mixed-precision GGUF support** (`patches/vllm-hyperinkling-gguf.patch`): 13 GGML codecs (`Q8_0`, `Q2_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_S`, `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_NL/XS`) with fused CUDA decode GEMV (`gguf_gemv_bf16`) + grouped MoE BMM (`gguf_moe_bmm_bf16`), cuBLAS prefill, and Breakable CUDA Graph capture/replay.
+> - **KVarN `K4V3` KV-cache quantization (`patches/vllm-hyperinkling-kvarn.patch`):** Compresses Inkling-2's 8 global attention KV caches to **128 B/token** (`4-bit K` + `2+1` split-plane `3-bit V`, Hadamard + log-domain Sinkhorn, **2.0× smaller than `fp8`**), fitting **`1,052,452` tokens** in 24 GB VRAM (`1.00×` full **1M** native context, or **2× 524K** concurrent subagents in VRAM without offloading).
+> - **Launcher:** [start-gguf.sh](start-gguf.sh) defaults to `HYPERINKLING_KVARN=k4v3`, `max_model_len=1048576`, `max_num_seqs=2`, and `fp8` SWA caches.
+> - See **[docs/GGUF.md](docs/GGUF.md)** for architecture details, A/B quality results, and tuning guides.
 
 ---
 

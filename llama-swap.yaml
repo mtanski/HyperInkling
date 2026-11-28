@@ -7,7 +7,7 @@ models:
       - local
       - inkling-2-mini-planning
     cmd: >-
-      env RECIPE=planning HOST=127.0.0.1 PORT=${PORT} DASHBOARD=0 WARMUP=0
+      env RECIPE=planning MAX_SEQS=2 IMAGES=0 HOST=127.0.0.1 PORT=${PORT} DASHBOARD=0 WARMUP=0
       /home/mtanski/hyperinkling/start-gguf.sh
     proxy: http://127.0.0.1:${PORT}
 
@@ -37,6 +37,6 @@ models:
 
   inkling-2-mini-fast:
     cmd: >-
-      env RECIPE=fast-190 HOST=127.0.0.1 PORT=${PORT} DASHBOARD=0 WARMUP=0
+      env RECIPE=fast-190 MAX_SEQS=2 IMAGES=0 HOST=127.0.0.1 PORT=${PORT} DASHBOARD=0 WARMUP=0
       /home/mtanski/hyperinkling/start-gguf.sh
     proxy: http://127.0.0.1:${PORT}

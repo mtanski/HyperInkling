@@ -25,22 +25,3 @@ services:
             - driver: nvidia
               count: 1
               capabilities: [gpu]
-
-  kilo:
-    build:
-      context: .
-      dockerfile: Dockerfile.kilo
-    image: hyperinkling-kilo:latest
-    restart: unless-stopped
-    depends_on:
-      - hyperinkling-swap
-    ports:
-      - "4097:4097"
-    environment:
-      - ZAI_API_KEY=${ZAI_API_KEY:-}
-    volumes:
-      - ${WORKSPACE_DIR:-.}:/workspace
-      - ${KILO_CONFIG_DIR:-/home/mtanski/.config/kilo}:/root/.config/kilo
-      - ${KILO_DATA_DIR:-/home/mtanski/.local/share/kilo}:/root/.local/share/kilo
-    extra_hosts:
-      - "localhost:host-gateway"

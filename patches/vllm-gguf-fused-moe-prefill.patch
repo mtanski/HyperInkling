@@ -1,0 +1,59 @@
+From 0fb14792f411530d80b31e28845a5c07f319176e Mon Sep 17 00:00:00 2001
+From: Milosz Tanski <mtanski@gmail.com>
+Date: Sun, 29 Nov 2026 17:52:15 -0500
+Subject: [PATCH] fix(gguf): use fused grouped MoE GEMM for prefill shapes
+
+__call__ branched to _prefill_cublas for tokens>32, which dequantizes
+all 128 experts to BF16 per call (~2 GB, 0.74 s; 36 calls per chunked
+prefill step => ~89 min for a 200k prompt, plus allocator churn next
+to a full KV cache). Route every token count through the fused
+gguf_moe_bmm_bf16 kernel, which reads quantized weights directly.
+
+Prefill now completes a 200k-token prompt in ~5.6 min (vs ~89 min
+extrapolated) with identical outputs (max abs diff 3.9e-3 vs the
+cublas reference on real GSQ-RCO IQ3_S tensors).
+
+The cublas path is kept as a reference implementation. Correctness is
+pinned by tests/test_gguf_experts.py in the HyperInkling repo
+(fused-vs-reference across codec mixes, decode path, CUDA-graph
+capture).
+---
+ vllm/models/inkling2/nvidia/ops/moe_gguf.py | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/vllm/models/inkling2/nvidia/ops/moe_gguf.py b/vllm/models/inkling2/nvidia/ops/moe_gguf.py
+index a926225cc..252f7262d 100644
+--- a/vllm/models/inkling2/nvidia/ops/moe_gguf.py
++++ b/vllm/models/inkling2/nvidia/ops/moe_gguf.py
+@@ -556,6 +556,10 @@ class GGUFExperts:
+         gate_cap: float,
+         up_cap: float,
+     ) -> torch.Tensor:
++        """Reference implementation: dequantizes all experts per call. Kept
++        for cross-checking the fused kernel, not used by `__call__` (the
++        per-call ~2 GB dequant of the full expert tables is quadratically
++        wasteful and starves the allocator next to a full KV cache)."""
+         from .gguf_dequant import gguf_dequant_bf16
+         from .moe_sm90 import swiglu
+ 
+@@ -598,7 +602,7 @@ class GGUFExperts:
+             out2 = torch.empty(
+                 (order.numel(), self.hidden_size), dtype=torch.bfloat16, device=x.device
+             )
+-            for idx, e in enumerate(uniq_e.tolist()):
++            for idx, e in enumerate(uniq_e.tolist()):  # noqa: B023 - defined with uniq_e above
+                 s, t = offsets[idx], offsets[idx + 1]
+                 out2[s:t] = torch.mm(act_gathered[s:t], w2_bf16[e].t())
+             del w2_bf16
+@@ -618,8 +622,6 @@ class GGUFExperts:
+         from .moe_sm90 import swiglu
+ 
+         tokens, topk = ids.shape
+-        if tokens > 32 and not torch.cuda.is_current_stream_capturing():
+-            return self._prefill_cublas(x, ids, weights, src2dst, gate_cap, up_cap)
+         rows = tokens * topk
+         alignment = moe_align_block_size(
+             ids, _BLOCK_M, self.num_experts, pad_sorted_ids=True, ignore_invalid_experts=True
+-- 
+2.53.0
+

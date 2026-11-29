@@ -1,0 +1,44 @@
+diff --git a/vllm/models/inkling2/nvidia/loop.py b/vllm/models/inkling2/nvidia/loop.py
+index 1ed1d9b52..eda49d89f 100644
+--- a/vllm/models/inkling2/nvidia/loop.py
++++ b/vllm/models/inkling2/nvidia/loop.py
+@@ -12,6 +12,7 @@ controller. Each sublayer's short conv runs fused with the next AttnRes mix
+ (and small batches at TP > 1 with its all-reduce); without sequence parallel.
+ """
+ 
++import os
+ from collections.abc import Sequence
+ 
+ import torch
+@@ -33,6 +34,9 @@ from .ops.bgemv import controller_gemv
+ from .ops.linear import linear_k_groups
+ from .ops.ll_gemm_sm120 import sm12x_bf16_ll_gemm, use_sm12x_bf16_ll_gemm
+ from .ops.loop import blend_rms_norm, pair_rms_norm
++
++_LOOPCD_ALPHA = float(os.environ.get("HYPERINKLING_LOOPCD_ALPHA", "0") or 0)
++_LOOPCD_PASS = int(os.environ.get("HYPERINKLING_LOOPCD_PASS", "0") or 0)
+ from .sconv import conv_metadata
+ 
+ LOOP_STREAMS = ("attn", "k", "v", "mlp")
+@@ -360,6 +364,7 @@ class Inkling2LoopModel(Inkling2Model):
+         next_norm: nn.Module | None
+         num_blocks = 0
+         inputs = bank = prelude_blocks = prelude_partial = prelude_dests = None
++        loopcd_early = None
+         for visit, (i, pass_idx) in enumerate(visits):
+             looped = pass_idx > 0
+             if i == core.start and not looped:
+@@ -407,8 +412,13 @@ class Inkling2LoopModel(Inkling2Model):
+                 tau,
+                 plan,
+             )
++            if _LOOPCD_ALPHA != 0.0 and i == core.stop - 1 and pass_idx == _LOOPCD_PASS:
++                loopcd_early = stack[num_blocks].clone()
+         assert inputs is not None
+         out = inputs[0]
++        if _LOOPCD_ALPHA != 0.0 and loopcd_early is not None:
++            early_norm = self.norm(loopcd_early)
++            out = out + _LOOPCD_ALPHA * (out - early_norm)
+         if self.aux_hidden_state_layers:
+             return out, [*aux_hidden_states, out]
+         return out

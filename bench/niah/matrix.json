@@ -1,0 +1,62 @@
+{
+ "balanced": {
+  "weights": "IQ3_S",
+  "kv": "KVarN k4v3",
+  "ctx": "830K",
+  "niah": "5/5",
+  "reasoning": "1/4",
+  "loops": 0,
+  "prefill_s": 339,
+  "notes": "1-hop lookup + format failures in reasoning probe"
+ },
+ "planning": {
+  "weights": "W4A16",
+  "kv": "KVarN k4v3",
+  "ctx": "572K",
+  "niah": "3/5 strict, 5/5 values in reasoning",
+  "reasoning": "3/4",
+  "loops": 0,
+  "prefill_s": 116,
+  "notes": "instruction drift only"
+ },
+ "fp8": {
+  "weights": "IQ3_S",
+  "kv": "fp8",
+  "ctx": "440K",
+  "niah": "5/5",
+  "reasoning": "3/4",
+  "loops": 0,
+  "prefill_s": 304,
+  "notes": "cleanest compliance"
+ },
+ "fast": {
+  "weights": "W4A16",
+  "kv": "fp8",
+  "ctx": "349K",
+  "niah": "0/5 (refusal)",
+  "reasoning": "3/4",
+  "loops": 0,
+  "prefill_s": 82,
+  "notes": "refuses 'credentials' extraction at depth; recalls record structure"
+ },
+ "max-context": {
+  "weights": "IQ3_S",
+  "kv": "KVarN k4v3",
+  "ctx": "1M",
+  "niah": "5/5 (after token bump)",
+  "reasoning": "2/4",
+  "loops": 0,
+  "prefill_s": 353,
+  "notes": "chatty format; needed 1500-token budget"
+ },
+ "subagents": {
+  "weights": "IQ3_S",
+  "kv": "fp8",
+  "ctx": "200K x4 slots",
+  "niah": "5/5 @126k (200k prompt exceeds its cap)",
+  "reasoning": "n/a (parallel worker variant)",
+  "loops": 0,
+  "prefill_s": 192,
+  "notes": "drafter caps seq at 200000; same weights family as fp8"
+ }
+}

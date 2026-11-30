@@ -28,7 +28,7 @@ models:
   inkling-2-mini-subagents:
     useModelName: inkling-2-mini
     cmd: >-
-      env RECIPE=subagents MAX_LEN=500000 HOST=127.0.0.1 PORT=${PORT}
+      env RECIPE=subagents HOST=127.0.0.1 PORT=${PORT}
       /home/mtanski/hyperinkling/start-gguf.sh
     proxy: http://127.0.0.1:${PORT}
 
